@@ -33,6 +33,8 @@ swift test
 
    This command verifies the code without requesting another SMS. Use `--area-code` if your number's area code is not `+86`.
 
+   If SMS verification fails, the CLI reports the HTTP status and any numeric service error code without printing the response body or personal data.
+
 2. Export personal records to a new JSON file (default 20 pages per source, maximum 100):
 
    ```sh
