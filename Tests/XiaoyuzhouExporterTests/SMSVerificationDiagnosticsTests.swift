@@ -36,7 +36,7 @@ struct SMSVerificationDiagnosticsTests {
     }
 
     private func checkDiagnostic(_ rejection: Rejection) async {
-        let io = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["654321"])
+        let io = FakeTerminalIO(hiddenInputs: ["2025550142", "654321"])
         let store = KeychainCredentialStore(operations: FakeSecItemClient())
         let cli = ExporterCLI(io: io, transport: rejection, credentialStore: store)
 
@@ -44,7 +44,7 @@ struct SMSVerificationDiagnosticsTests {
 
         #expect(result == 1)
         #expect(io.stdoutText.isEmpty)
-        #expect(io.stderrText == "Phone number (+1): SMS verification code (hidden): Error: auth.login_with_sms \(rejection.diagnostic)\n")
+        #expect(io.stderrText == "Phone number (+1, hidden): SMS verification code (hidden): Error: auth.login_with_sms \(rejection.diagnostic)\n")
     }
 
     struct Rejection: HTTPTransport {

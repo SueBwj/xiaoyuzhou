@@ -14,7 +14,7 @@ struct OfflineQRVerificationTests {
         #expect(throws: ExporterError.invalidArguments("unknown command: qr")) {
             _ = try CLIParser.parse(arguments: ["xyz-export", "qr"])
         }
-        #expect(throws: ExporterError.invalidArguments("unsupported login option: --qr")) {
+        #expect(throws: ExporterError.invalidArguments("unsupported login option")) {
             _ = try CLIParser.parse(arguments: ["xyz-export", "login", "--qr"])
         }
         #expect(!ExporterCLI.helpText.contains("qr"))

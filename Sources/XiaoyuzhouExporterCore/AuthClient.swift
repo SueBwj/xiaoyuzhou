@@ -28,12 +28,10 @@ public final class XiaoyuzhouClient: Sendable {
     public func sendSMSCode(phone: String, areaCode: String = "+86") async throws {
         let trimmedPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedArea = areaCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPhone.isEmpty else {
-            throw ExporterError.invalidArguments("phone number must not be empty")
-        }
-        guard !trimmedArea.isEmpty else {
-            throw ExporterError.invalidArguments("area code must not be empty")
-        }
+        try SMSInput.validate(phone: trimmedPhone, areaCode: trimmedArea)
+        try Task.checkCancellation()
+        _ = try credentialStore.load()
+        try Task.checkCancellation()
 
         let payload: [String: String] = [
             "mobilePhoneNumber": trimmedPhone,
@@ -45,6 +43,7 @@ public final class XiaoyuzhouClient: Sendable {
             headers: appHeaders(),
             body: body
         )
+        try Task.checkCancellation()
         try validateAuthResponse(response, operation: .sendCode)
     }
 
@@ -56,12 +55,16 @@ public final class XiaoyuzhouClient: Sendable {
         let trimmedPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCode = verifyCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedArea = areaCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPhone.isEmpty, !trimmedCode.isEmpty else {
-            throw ExporterError.invalidArguments("phone number and verification code must not be empty")
+        try SMSInput.validate(phone: trimmedPhone, areaCode: trimmedArea)
+        guard SMSInput.isDigits(trimmedCode) else {
+            throw ExporterError.invalidArguments("enter the verification code with digits only")
         }
+        try Task.checkCancellation()
+        let existing = try credentialStore.load()
+        try Task.checkCancellation()
 
         let payload: [String: String] = [
-            "areaCode": trimmedArea.isEmpty ? "+86" : trimmedArea,
+            "areaCode": trimmedArea,
             "verifyCode": trimmedCode,
             "mobilePhoneNumber": trimmedPhone,
         ]
@@ -71,29 +74,22 @@ public final class XiaoyuzhouClient: Sendable {
             headers: appHeaders(),
             body: body
         )
+        try Task.checkCancellation()
         let rootObject = try validateAuthResponse(response, operation: .loginWithSMS)
-
         let dataObj = rootObject?["data"]?.objectValue
-        let accessToken = nonEmptyToken(
-            response.headerValue(forCaseInsensitiveName: "x-jike-access-token")
-                ?? dataObj?["x-jike-access-token"]?.stringValue
-        )
-        let refreshToken = nonEmptyToken(
-            response.headerValue(forCaseInsensitiveName: "x-jike-refresh-token")
-                ?? dataObj?["x-jike-refresh-token"]?.stringValue
-        )
-        guard let accessToken, let refreshToken else {
+        func values(for name: String) -> [String] {
+            var values = response.headers.compactMap { key, value in
+                key.lowercased() == name ? value : nil
+            }
+            if let field = dataObj?[name] { values.append(field.stringValue ?? "") }
+            return values
+        }
+        guard let tokens = SessionTokens(access: values(for: "x-jike-access-token"),
+                                         refresh: values(for: "x-jike-refresh-token")) else {
             throw ExporterError.invalidResponseShape(operation: AllowedOperation.loginWithSMS.rawValue)
         }
-
-        let existingDeviceId = try? credentialStore.load()?.deviceId
-        let credentials = StoredCredentials(
-            accessToken: accessToken,
-            refreshToken: refreshToken,
-            deviceId: existingDeviceId ?? deviceIdGenerator(),
-            savedAt: isoTimestamp(clock())
-        )
-        // Save failure MUST propagate and prevent reporting login success.
+        let credentials = tokens.credentials(deviceID: existing?.deviceId ?? deviceIdGenerator(), clock: clock)
+        try Task.checkCancellation()
         try credentialStore.save(credentials)
     }
 
@@ -382,6 +378,51 @@ public final class XiaoyuzhouClient: Sendable {
             headers["Timezone"] = "Asia/Shanghai"
         }
         return headers
+    }
+}
+
+enum SMSInput {
+    static func isDigits(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    static func isAreaCode(_ value: String) -> Bool {
+        let digits = String(value.dropFirst())
+        return value.hasPrefix("+") && digits.utf8.count <= 3 && digits.first != "0" && isDigits(digits)
+    }
+
+    static func isPhoneNumber(_ value: String, areaCode: String) -> Bool {
+        // E.164 permits up to 15 digits including the calling code.
+        isDigits(value) && value.utf8.count <= 16 - areaCode.utf8.count
+    }
+
+    static func validate(phone: String, areaCode: String) throws {
+        guard isAreaCode(areaCode), isPhoneNumber(phone, areaCode: areaCode) else {
+            throw ExporterError.invalidArguments("enter the phone number as digits and the country calling code separately")
+        }
+    }
+}
+
+struct SessionTokens: Sendable {
+    let access: String
+    let refresh: String
+
+    init?(access: [String], refresh: [String]) {
+        func unique(_ candidates: [String]) -> String? {
+            let values = Set(candidates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            guard values.count == 1, let value = values.first, !value.isEmpty,
+                  !value.contains(","), !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return nil
+            }
+            return value
+        }
+        guard let access = unique(access), let refresh = unique(refresh) else { return nil }
+        self.access = access
+        self.refresh = refresh
+    }
+
+    func credentials(deviceID: String, clock: () -> Date) -> StoredCredentials {
+        StoredCredentials(accessToken: access, refreshToken: refresh, deviceId: deviceID, savedAt: isoTimestamp(clock()))
     }
 }
 
