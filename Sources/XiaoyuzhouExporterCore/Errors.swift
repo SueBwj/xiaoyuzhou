@@ -13,6 +13,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
     case serviceFailure(operation: String, serviceCode: Int)
     case forbidden(operation: String, status: Int)
     case captchaOrChallenge(operation: String, status: Int)
+    case smsSliderRequired
     case authExpired(operation: String)
     case refreshFailed(operation: String, status: Int?)
     case notLoggedIn
@@ -33,7 +34,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .httpFailure: return "http_failure"
         case .serviceFailure: return "service_failure"
         case .forbidden: return "forbidden"
-        case .captchaOrChallenge: return "captcha_or_challenge"
+        case .captchaOrChallenge, .smsSliderRequired: return "captcha_or_challenge"
         case .authExpired: return "auth_expired"
         case .refreshFailed: return "refresh_failed"
         case .notLoggedIn: return "not_logged_in"
@@ -57,6 +58,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .serviceFailure(let op, _): return op
         case .forbidden(let op, _): return op
         case .captchaOrChallenge(let op, _): return op
+        case .smsSliderRequired: return AllowedOperation.sendCode.rawValue
         case .authExpired(let op): return op
         case .refreshFailed(let op, _): return op
         case .notLoggedIn: return "credential_load"
@@ -75,6 +77,8 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
              .forbidden(_, let status),
              .captchaOrChallenge(_, let status):
             return status
+        case .smsSliderRequired:
+            return 400
         case .refreshFailed(_, let status),
              .credentialUnreadable(_, let status):
             return status
@@ -105,6 +109,8 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
             return "\(op) stopped: forbidden (status \(status)); run login explicitly if needed"
         case .captchaOrChallenge(let op, let status):
             return "\(op) stopped: verification challenge required (status \(status))"
+        case .smsSliderRequired:
+            return "\(operationName) stopped: slider verification required (HTTP 400, code 1003)"
         case .authExpired(let op):
             return "\(op) stopped: access token expired and single refresh did not restore session; run login explicitly"
         case .refreshFailed(let op, let status):

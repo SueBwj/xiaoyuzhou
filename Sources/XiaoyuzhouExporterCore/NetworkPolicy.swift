@@ -14,18 +14,13 @@ public enum AllowedOperation: String, CaseIterable, Sendable {
     case episodeProgress = "episode_progress.list"
 
     public var host: String {
-        switch self {
-        case .sendCode, .loginWithSMS:
-            return "podcaster-api.xiaoyuzhoufm.com"
-        case .refreshToken, .subscriptions, .favoriteEpisodes, .favoriteComments, .playHistory, .episodeProgress:
-            return "api.xiaoyuzhoufm.com"
-        }
+        "api.xiaoyuzhoufm.com"
     }
 
     public var path: String {
         switch self {
-        case .sendCode: return "/v1/auth/send-code"
-        case .loginWithSMS: return "/v1/auth/login-with-sms"
+        case .sendCode: return "/v1/auth/sendCode"
+        case .loginWithSMS: return "/v1/auth/loginOrSignUpWithSMS"
         case .refreshToken: return "/app_auth_tokens.refresh"
         case .subscriptions: return "/v1/subscription/list"
         case .favoriteEpisodes: return "/v1/favorite/list"
