@@ -219,24 +219,34 @@ public final class XiaoyuzhouClient: Sendable {
         _ response: HTTPResponseData,
         operation: AllowedOperation
     ) throws -> [String: JSONValue]? {
-        if let err = detectForbiddenOrChallenge(response, operation: operation) {
-            throw err
+        let status = response.statusCode
+        let obj = (try? JSONValue.parse(data: response.body))?.objectValue
+        let serviceErrorCode = extractServiceCode(obj).flatMap { $0 == 0 || $0 == 200 ? nil : $0 }
+        let failure: ExporterError
+        if let classified = classifyForbiddenOrChallenge(status: status, object: obj, operation: operation) {
+            failure = classified
+        } else if status == 401 || serviceErrorCode == 401 {
+            failure = .httpFailure(operation: operation.rawValue, status: 401)
+        } else if !(200...299).contains(status) {
+            failure = .httpFailure(operation: operation.rawValue, status: status)
+        } else if let serviceErrorCode {
+            failure = .serviceFailure(operation: operation.rawValue, serviceCode: serviceErrorCode)
+        } else if obj?["success"]?.boolValue == false {
+            failure = .httpFailure(operation: operation.rawValue, status: status)
+        } else {
+            return obj
         }
-        let parsed = try? JSONValue.parse(data: response.body)
-        let obj = parsed?.objectValue
-        if response.statusCode == 401 || extractServiceCode(obj) == 401 {
-            throw ExporterError.httpFailure(operation: operation.rawValue, status: 401)
+
+        if operation == .loginWithSMS, let serviceErrorCode {
+            let reason: ExporterError.SMSVerificationFailureReason = switch failure {
+            case .forbidden: .forbidden
+            case .captchaOrChallenge: .challenge
+            case .serviceFailure: .serviceFailure
+            default: .httpFailure
+            }
+            throw ExporterError.smsVerificationFailure(reason: reason, status: status, serviceCode: serviceErrorCode)
         }
-        guard (200...299).contains(response.statusCode) else {
-            throw ExporterError.httpFailure(operation: operation.rawValue, status: response.statusCode)
-        }
-        if let serviceCode = extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
-            throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: serviceCode)
-        }
-        if let success = obj?["success"]?.boolValue, !success {
-            throw ExporterError.httpFailure(operation: operation.rawValue, status: response.statusCode)
-        }
-        return obj
+        throw failure
     }
 
     private func parseReadResponse(
@@ -288,8 +298,16 @@ public final class XiaoyuzhouClient: Sendable {
         operation: AllowedOperation
     ) -> ExporterError? {
         let obj = (try? JSONValue.parse(data: response.body))?.objectValue
+        return classifyForbiddenOrChallenge(status: response.statusCode, object: obj, operation: operation)
+    }
+
+    private func classifyForbiddenOrChallenge(
+        status: Int,
+        object obj: [String: JSONValue]?,
+        operation: AllowedOperation
+    ) -> ExporterError? {
         let serviceCode = extractServiceCode(obj)
-        if operation == .sendCode, response.statusCode == 400, serviceCode == 1003 {
+        if operation == .sendCode, status == 400, serviceCode == 1003 {
             return .smsSliderRequired
         }
         let errorTag = (
@@ -308,9 +326,9 @@ public final class XiaoyuzhouClient: Sendable {
             || combined.contains("滑动")
             || combined.contains("人机")
         {
-            return .captchaOrChallenge(operation: operation.rawValue, status: response.statusCode)
+            return .captchaOrChallenge(operation: operation.rawValue, status: status)
         }
-        if response.statusCode == 403 || serviceCode == 403 {
+        if status == 403 || serviceCode == 403 {
             return .forbidden(operation: operation.rawValue, status: 403)
         }
         return nil

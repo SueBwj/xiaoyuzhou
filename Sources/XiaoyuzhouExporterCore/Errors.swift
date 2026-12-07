@@ -11,6 +11,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
     case invalidResponseShape(operation: String)
     case httpFailure(operation: String, status: Int)
     case serviceFailure(operation: String, serviceCode: Int)
+    case smsVerificationFailure(reason: SMSVerificationFailureReason, status: Int, serviceCode: Int)
     case forbidden(operation: String, status: Int)
     case captchaOrChallenge(operation: String, status: Int)
     case smsSliderRequired
@@ -24,6 +25,13 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
     case cursorAnomaly(source: String, reason: String)
     case partialFailure(incompleteReasons: [String])
 
+    public enum SMSVerificationFailureReason: String, Sendable {
+        case httpFailure = "http_failure"
+        case serviceFailure = "service_failure"
+        case forbidden = "forbidden"
+        case challenge = "captcha_or_challenge"
+    }
+
     public var code: String {
         switch self {
         case .invalidArguments: return "invalid_arguments"
@@ -33,6 +41,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .invalidResponseShape: return "invalid_response_shape"
         case .httpFailure: return "http_failure"
         case .serviceFailure: return "service_failure"
+        case .smsVerificationFailure(let reason, _, _): return reason.rawValue
         case .forbidden: return "forbidden"
         case .captchaOrChallenge, .smsSliderRequired: return "captcha_or_challenge"
         case .authExpired: return "auth_expired"
@@ -56,6 +65,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .invalidResponseShape(let op): return op
         case .httpFailure(let op, _): return op
         case .serviceFailure(let op, _): return op
+        case .smsVerificationFailure: return AllowedOperation.loginWithSMS.rawValue
         case .forbidden(let op, _): return op
         case .captchaOrChallenge(let op, _): return op
         case .smsSliderRequired: return AllowedOperation.sendCode.rawValue
@@ -74,6 +84,7 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         switch self {
         case .redirectRejected(_, let status),
              .httpFailure(_, let status),
+             .smsVerificationFailure(_, let status, _),
              .forbidden(_, let status),
              .captchaOrChallenge(_, let status):
             return status
@@ -105,6 +116,16 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
             return "\(op) failed with HTTP \(status)"
         case .serviceFailure(let op, let serviceCode):
             return "\(op) failed with service code \(serviceCode)"
+        case .smsVerificationFailure(let reason, let status, let serviceCode):
+            let diagnostic = "HTTP \(status), service code \(serviceCode)"
+            switch reason {
+            case .httpFailure, .serviceFailure:
+                return "\(operationName) failed (\(diagnostic))"
+            case .forbidden:
+                return "\(operationName) stopped: forbidden (\(diagnostic)); run login explicitly if needed"
+            case .challenge:
+                return "\(operationName) stopped: verification challenge required (\(diagnostic))"
+            }
         case .forbidden(let op, let status):
             return "\(op) stopped: forbidden (status \(status)); run login explicitly if needed"
         case .captchaOrChallenge(let op, let status):
