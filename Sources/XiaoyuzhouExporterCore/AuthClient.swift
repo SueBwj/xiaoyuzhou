@@ -42,7 +42,7 @@ public final class XiaoyuzhouClient: Sendable {
         let body = try JSONEncoder().encode(payload)
         let response = try await transport.send(
             operation: .sendCode,
-            headers: webHeaders(),
+            headers: appHeaders(),
             body: body
         )
         try validateAuthResponse(response, operation: .sendCode)
@@ -68,7 +68,7 @@ public final class XiaoyuzhouClient: Sendable {
         let body = try JSONEncoder().encode(payload)
         let response = try await transport.send(
             operation: .loginWithSMS,
-            headers: webHeaders(),
+            headers: appHeaders(),
             body: body
         )
         let rootObject = try validateAuthResponse(response, operation: .loginWithSMS)
@@ -121,11 +121,7 @@ public final class XiaoyuzhouClient: Sendable {
 
         let firstResponse = try await transport.send(
             operation: operation,
-            headers: appHeaders(
-                accessToken: credentials.accessToken,
-                deviceId: credentials.deviceId,
-                contentType: "application/json"
-            ),
+            headers: appHeaders(credentials: credentials),
             body: bodyData
         )
 
@@ -138,11 +134,7 @@ public final class XiaoyuzhouClient: Sendable {
 
             let retryResponse = try await transport.send(
                 operation: operation,
-                headers: appHeaders(
-                    accessToken: credentials.accessToken,
-                    deviceId: credentials.deviceId,
-                    contentType: "application/json"
-                ),
+                headers: appHeaders(credentials: credentials),
                 body: bodyData
             )
             if isExplicitAuthExpired(retryResponse) {
@@ -158,11 +150,7 @@ public final class XiaoyuzhouClient: Sendable {
         current: StoredCredentials,
         triggeringOperation: AllowedOperation
     ) async throws -> StoredCredentials {
-        var headers = appHeaders(
-            accessToken: current.accessToken,
-            deviceId: current.deviceId,
-            contentType: "application/x-www-form-urlencoded; charset=utf-8"
-        )
+        var headers = appHeaders(credentials: current, contentType: "application/x-www-form-urlencoded; charset=utf-8")
         headers["x-jike-refresh-token"] = current.refreshToken
 
         let response: HTTPResponseData
@@ -301,6 +289,9 @@ public final class XiaoyuzhouClient: Sendable {
     ) -> ExporterError? {
         let obj = (try? JSONValue.parse(data: response.body))?.objectValue
         let serviceCode = extractServiceCode(obj)
+        if operation == .sendCode, response.statusCode == 400, serviceCode == 1003 {
+            return .smsSliderRequired
+        }
         let errorTag = (
             obj?["error"]?.stringValue
                 ?? obj?["type"]?.stringValue
@@ -341,23 +332,11 @@ public final class XiaoyuzhouClient: Sendable {
 
     // MARK: - Fixed Header Builders
 
-    private func webHeaders() -> [String: String] {
-        [
-            "accept": "application/json, text/plain, */*",
-            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "content-type": "application/json;charset=UTF-8",
-            "origin": "https://podcaster.xiaoyuzhoufm.com",
-            "referer": "https://podcaster.xiaoyuzhoufm.com/",
-            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-        ]
-    }
-
     private func appHeaders(
-        accessToken: String,
-        deviceId: String,
-        contentType: String
+        credentials: StoredCredentials? = nil,
+        contentType: String = "application/json"
     ) -> [String: String] {
-        [
+        var headers = [
             "Host": "api.xiaoyuzhoufm.com",
             "User-Agent": "Xiaoyuzhou/2.98.0 (build:2908; iOS 26.2.1)",
             "Market": "AppStore",
@@ -376,12 +355,15 @@ public final class XiaoyuzhouClient: Sendable {
             "WifiConnected": "true",
             "OS-Version": "26.2.1",
             "x-custom-xiaoyuzhou-app-dev": "",
-            "x-jike-device-id": deviceId,
-            "x-jike-device-properties": "",
-            "x-jike-access-token": accessToken,
-            "Local-Time": isoTimestamp(clock()),
-            "Timezone": "Asia/Shanghai",
         ]
+        if let credentials {
+            headers["x-jike-device-id"] = credentials.deviceId
+            headers["x-jike-device-properties"] = ""
+            headers["x-jike-access-token"] = credentials.accessToken
+            headers["Local-Time"] = isoTimestamp(clock())
+            headers["Timezone"] = "Asia/Shanghai"
+        }
+        return headers
     }
 }
 

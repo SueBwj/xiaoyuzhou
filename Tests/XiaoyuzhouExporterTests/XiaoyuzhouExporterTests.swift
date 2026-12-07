@@ -9,7 +9,7 @@ struct XiaoyuzhouExporterTests {
 
     // MARK: - 1. Network Policy & Transport Boundary (SCR-371 Spec: Auth/Read Allowlist, No Proxy/Redirect)
 
-    @Test("NetworkPolicy allows only fixed Xiaoyuzhou HTTPS POST endpoints and rejects writes or arbitrary URLs")
+    @Test("NetworkPolicy allows only fixed Xiaoyuzhou HTTPS POST endpoints and rejects retired login routes and writes")
     func networkPolicyAllowlistAndRejections() throws {
         for op in AllowedOperation.allCases {
             var req = URLRequest(url: op.url)
@@ -19,8 +19,9 @@ struct XiaoyuzhouExporterTests {
             #expect(resolved == op)
         }
 
-        // Write endpoints from ultrazg/xyz must be rejected.
         let forbiddenEndpoints = [
+            "https://podcaster-api.xiaoyuzhoufm.com/v1/auth/send-code",
+            "https://podcaster-api.xiaoyuzhoufm.com/v1/auth/login-with-sms",
             "https://api.xiaoyuzhoufm.com/v1/subscription/update",
             "https://api.xiaoyuzhoufm.com/v1/subscription-star/update",
             "https://api.xiaoyuzhoufm.com/v1/favorite/update",
@@ -87,40 +88,52 @@ struct XiaoyuzhouExporterTests {
         let store = KeychainCredentialStore(operations: secClient)
         let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
 
-        let placeholderPhone = "13900008888"
+        let placeholderPhone = "2025550142"
         let placeholderCode = "654321"
         let placeholderAccess = "PLACEHOLDER_ACCESS_INITIAL_SECRET"
         let placeholderRefresh = "PLACEHOLDER_REFRESH_INITIAL_SECRET"
 
         MockURLProtocol.reset { req in
-            if req.url.path == "/v1/auth/send-code" {
-                #expect(req.url.host == "podcaster-api.xiaoyuzhoufm.com")
-                #expect(req.bodyJSON?["mobilePhoneNumber"] as? String == placeholderPhone)
-                #expect(req.bodyJSON?["areaCode"] as? String == "+86")
+            if req.url == AllowedOperation.sendCode.url {
                 return .response(status: 200, headers: [:], body: jsonData(["code": 200, "msg": "OK"]))
             }
-            if req.url.path == "/v1/auth/login-with-sms" {
-                #expect(req.url.host == "podcaster-api.xiaoyuzhoufm.com")
-                #expect(req.bodyJSON?["verifyCode"] as? String == placeholderCode)
-                return .response(
-                    status: 200,
-                    headers: [
-                        "x-jike-access-token": placeholderAccess,
-                        "x-jike-refresh-token": placeholderRefresh,
-                    ],
-                    body: jsonData(["data": ["user": ["uid": "uid123", "nickname": "TestUser"]]])
-                )
-            }
-            return .response(status: 200, headers: [:], body: jsonData(["data": []]))
+            return .response(
+                status: 200,
+                headers: [
+                    "x-jike-access-token": placeholderAccess,
+                    "x-jike-refresh-token": placeholderRefresh,
+                ],
+                body: jsonData(["data": ["user": ["uid": "uid123", "nickname": "TestUser"]]])
+            )
         }
 
         let loginIO = FakeTerminalIO(visibleInputs: [placeholderPhone], hiddenInputs: [placeholderCode])
         let loginCLI = ExporterCLI(io: loginIO, transport: transport, credentialStore: store)
-        let loginExit = await loginCLI.run(arguments: ["xyz-export", "login"])
+        let loginExit = await loginCLI.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
         #expect(loginExit == 0)
         #expect(loginIO.hiddenPromptsCount == 1)
 
-        // Verify Keychain item properties: non-synchronizable, device-only accessible, no phone/code stored.
+        // ultrazg/xyz#31 documents the App request contract independently of the allowlist.
+        let requests = MockURLProtocol.recordedRequests()
+        #expect(requests.map(\.url.absoluteString) == [
+            "https://api.xiaoyuzhoufm.com/v1/auth/sendCode",
+            "https://api.xiaoyuzhoufm.com/v1/auth/loginOrSignUpWithSMS",
+        ])
+        #expect(requests.map(\.method) == ["POST", "POST"])
+        let phoneFields = ["mobilePhoneNumber": placeholderPhone, "areaCode": "+1"]
+        let loginFields = phoneFields.merging(["verifyCode": placeholderCode]) { _, code in code }
+        #expect(requests.map { $0.bodyJSON as? [String: String] } == [phoneFields, loginFields])
+        for request in requests {
+            let headers = Dictionary(uniqueKeysWithValues: request.headers.map { ($0.key.lowercased(), $0.value) })
+            #expect(headers["bundleid"] == "app.podcast.cosmos")
+            #expect(headers["os"] == "ios")
+            #expect(headers["user-agent"]?.hasPrefix("Xiaoyuzhou/") == true)
+            #expect(headers["content-type"] == "application/json")
+            for disallowed in ["origin", "referer", "x-jike-access-token", "x-jike-refresh-token", "x-jike-device-id"] {
+                #expect(headers[disallowed] == nil)
+            }
+        }
+
         let added = try #require(secClient.lastAddedAttributes)
         #expect((added[kSecAttrSynchronizable as String] as? Bool) == false)
         #expect((added[kSecAttrAccessible as String] as? String) == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String))
@@ -131,20 +144,13 @@ struct XiaoyuzhouExporterTests {
         #expect(storedString.contains(placeholderAccess))
         #expect(storedString.contains(placeholderRefresh))
 
-        // Scrubbing check on login stdout/stderr.
-        #expect(!loginIO.stdoutText.contains(placeholderAccess))
-        #expect(!loginIO.stdoutText.contains(placeholderRefresh))
-        #expect(!loginIO.stdoutText.contains(placeholderPhone))
-        #expect(!loginIO.stderrText.contains(placeholderCode))
+        for value in [placeholderAccess, placeholderRefresh, placeholderPhone, placeholderCode] {
+            #expect(!loginIO.stdoutText.contains(value))
+            #expect(!loginIO.stderrText.contains(value))
+        }
 
-        // Simulate process restart: new CLI instance, same Keychain store, run export -> must NOT call SMS or refresh.
-        MockURLProtocol.reset { req in
-            #expect(req.url.host == "api.xiaoyuzhoufm.com")
-            #expect(req.url.path != "/v1/auth/send-code")
-            #expect(req.url.path != "/v1/auth/login-with-sms")
-            #expect(req.url.path != "/app_auth_tokens.refresh")
-            #expect(req.headers["x-jike-access-token"] == placeholderAccess)
-            return .response(status: 200, headers: [:], body: jsonData(["data": []]))
+        MockURLProtocol.reset { _ in
+            .response(status: 200, headers: [:], body: jsonData(["data": []]))
         }
 
         let outDir = makeTempDirectory()
@@ -155,15 +161,65 @@ struct XiaoyuzhouExporterTests {
         let restartedCLI = ExporterCLI(io: exportIO, transport: transport, credentialStore: store)
         let exportExit = await restartedCLI.run(arguments: ["xyz-export", "export", "--output", outFile.path])
         #expect(exportExit == 0)
-        let ops = MockURLProtocol.recordedRequests().map(\.url.path)
-        #expect(ops == [
-            "/v1/subscription/list",
-            "/v1/favorite/list",
-            "/v1/comment/collect/list",
-            "/v1/episode-played/list-history",
+        let exportRequests = MockURLProtocol.recordedRequests()
+        #expect(exportRequests.map(\.url) == [
+            AllowedOperation.subscriptions.url,
+            AllowedOperation.favoriteEpisodes.url,
+            AllowedOperation.favoriteComments.url,
+            AllowedOperation.playHistory.url,
         ])
+        #expect(exportRequests.allSatisfy { $0.headers["x-jike-access-token"] == placeholderAccess })
         #expect(!exportIO.stdoutText.contains(placeholderAccess))
         #expect(!exportIO.stdoutText.contains(placeholderRefresh))
+    }
+
+    @Test("Xiaoyuzhou SMS slider response stops login and directs the user to the official app", arguments: [true, false])
+    func smsSliderStopsWithAppInstructions(includeMessage: Bool) async throws {
+        let store = KeychainCredentialStore(operations: FakeSecItemClient())
+        let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
+        let io = FakeTerminalIO(visibleInputs: ["2025550142"])
+        let cli = ExporterCLI(io: io, transport: transport, credentialStore: store)
+
+        // ultrazg/xyz#32 observed HTTP 400/code 1003; guidance must not depend on the accompanying message.
+        var response: [String: Any] = ["code": 1003]
+        if includeMessage { response["message"] = "empty captchaVerifyParam" }
+        let body = jsonData(response)
+        MockURLProtocol.reset { _ in .response(status: 400, headers: [:], body: body) }
+
+        let status = await cli.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
+        #expect(status == 1)
+        #expect(MockURLProtocol.recordedRequests().map(\.url) == [AllowedOperation.sendCode.url])
+        #expect(io.hiddenPromptsCount == 0)
+        #expect(io.stdoutText.isEmpty)
+        #expect(io.stderrText.contains("Complete the slider in the Xiaoyuzhou app"))
+        #expect(io.stderrText.contains("xyz-export login --use-app-code"))
+        #expect(!io.stderrText.contains("empty captchaVerifyParam"))
+        #expect(try store.load() == nil)
+    }
+
+    @Test("Login with an official-app SMS code submits only verification and saves a complete session")
+    func loginWithAppCodeDoesNotRequestSMS() async throws {
+        let store = KeychainCredentialStore(operations: FakeSecItemClient())
+        let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
+        let io = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["654321"])
+        let cli = ExporterCLI(io: io, transport: transport, credentialStore: store)
+
+        // ultrazg/xyz#31 verified that an App-issued SMS code returns both tokens in response headers.
+        MockURLProtocol.reset { _ in
+            .response(status: 200, headers: [
+                "X-Jike-Access-Token": "OFFLINE_ACCESS",
+                "X-Jike-Refresh-Token": "OFFLINE_REFRESH",
+            ], body: jsonData(["data": ["user": ["uid": "u1"]]]))
+        }
+
+        let status = await cli.run(arguments: ["xyz-export", "login", "--use-app-code", "--area-code", "+1"])
+        #expect(status == 0)
+        #expect(io.hiddenPromptsCount == 1)
+        #expect(!io.stderrText.contains("SMS verification code requested"))
+        #expect(MockURLProtocol.recordedRequests().map(\.url) == [AllowedOperation.loginWithSMS.url])
+        let saved = try #require(try store.load())
+        #expect(saved.accessToken == "OFFLINE_ACCESS")
+        #expect(saved.refreshToken == "OFFLINE_REFRESH")
     }
 
     @Test("Login stops on wrong SMS verification code or Keychain save failure without saving or claiming success")
@@ -172,24 +228,20 @@ struct XiaoyuzhouExporterTests {
         let store = KeychainCredentialStore(operations: secClient)
         let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
 
-        // Case A: Wrong verification code (HTTP 400).
-        MockURLProtocol.reset { req in
-            if req.url.path == "/v1/auth/send-code" {
-                return .response(status: 200, headers: [:], body: jsonData(["code": 200]))
-            }
-            return .response(status: 400, headers: [:], body: jsonData(["message": "invalid verify code"]))
+        MockURLProtocol.reset { _ in
+            .response(status: 400, headers: [:], body: jsonData(["message": "验证码错误"]))
         }
-        let wrongIO = FakeTerminalIO(visibleInputs: ["13900001111"], hiddenInputs: ["000000"])
+        let wrongIO = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["000000"])
         let cli = ExporterCLI(io: wrongIO, transport: transport, credentialStore: store)
-        let wrongExit = await cli.run(arguments: ["xyz-export", "login"])
-        #expect(wrongExit != 0)
+        let wrongExit = await cli.run(arguments: ["xyz-export", "login", "--use-app-code", "--area-code", "+1"])
+        #expect(wrongExit == 1)
+        #expect(MockURLProtocol.recordedRequests().map(\.url) == [AllowedOperation.loginWithSMS.url])
         #expect(try store.load() == nil)
         #expect(wrongIO.stdoutText.isEmpty)
 
-        // Case B: Server succeeds but Keychain save fails -> must fail and not report login success.
         secClient.forcedSaveStatus = errSecIO
         MockURLProtocol.reset { req in
-            if req.url.path == "/v1/auth/send-code" {
+            if req.url == AllowedOperation.sendCode.url {
                 return .response(status: 200, headers: [:], body: jsonData(["code": 200]))
             }
             return .response(
@@ -201,9 +253,9 @@ struct XiaoyuzhouExporterTests {
                 body: jsonData(["data": ["user": ["uid": "u1"]]])
             )
         }
-        let saveFailIO = FakeTerminalIO(visibleInputs: ["13900002222"], hiddenInputs: ["123456"])
+        let saveFailIO = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["123456"])
         let saveFailCLI = ExporterCLI(io: saveFailIO, transport: transport, credentialStore: store)
-        let saveFailExit = await saveFailCLI.run(arguments: ["xyz-export", "login"])
+        let saveFailExit = await saveFailCLI.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
         #expect(saveFailExit != 0)
         #expect(saveFailIO.stdoutText.isEmpty)
         #expect(saveFailIO.stderrText.contains("credential_save_failed"))
@@ -284,9 +336,8 @@ struct XiaoyuzhouExporterTests {
         let forbiddenExit = await forbiddenCLI.run(arguments: ["xyz-export", "export", "--output", forbiddenOut.path])
         #expect(forbiddenExit != 0)
         #expect(!FileManager.default.fileExists(atPath: forbiddenOut.path))
-        let forbiddenPaths = Set(MockURLProtocol.recordedRequests().map(\.url.path))
-        #expect(!forbiddenPaths.contains("/app_auth_tokens.refresh"))
-        #expect(!forbiddenPaths.contains("/v1/auth/send-code"))
+        let forbiddenPaths = Set(MockURLProtocol.recordedRequests().map(\.url))
+        #expect(forbiddenPaths.isDisjoint(with: [AllowedOperation.refreshToken.url, AllowedOperation.sendCode.url]))
         #expect(forbiddenIO.stderrText.contains("forbidden"))
 
         // Case C: Captcha/challenge response stops immediately without refresh or SMS.
@@ -311,7 +362,7 @@ struct XiaoyuzhouExporterTests {
         let refreshFailCLI = ExporterCLI(io: FakeTerminalIO(), transport: transport, credentialStore: store)
         let refreshFailExit = await refreshFailCLI.run(arguments: ["xyz-export", "export", "--output", refreshFailOut.path])
         #expect(refreshFailExit != 0)
-        #expect(!MockURLProtocol.recordedRequests().contains { $0.url.path == "/v1/auth/send-code" })
+        #expect(!MockURLProtocol.recordedRequests().contains { $0.url == AllowedOperation.sendCode.url })
 
         // Case E: Unreadable corrupt Keychain item stops before any network request.
         secClient.seedRawData(Data("not-json".utf8))
@@ -739,6 +790,13 @@ struct XiaoyuzhouExporterTests {
         #expect(doc2.metadata.sources.episodeProgress.stopReason == .requestFailed)
         #expect(doc2.metadata.sources.episodeProgress.unverifiedCount == 1)
         #expect(doc2.records.episodeProgress[0].recordStatus == .unverifiedRequestFailed)
+    }
+
+    @Test("A missing area code cannot swallow the no-SMS login flag")
+    func missingAreaCodeDoesNotConsumeAppCodeFlag() {
+        #expect(throws: ExporterError.invalidArguments("--area-code requires a value")) {
+            _ = try CLIParser.parse(arguments: ["xyz-export", "login", "--area-code", "--use-app-code"])
+        }
     }
 
     @Test("CLI rejects invalid flags, out-of-range max-pages, and never passes secrets via arguments")

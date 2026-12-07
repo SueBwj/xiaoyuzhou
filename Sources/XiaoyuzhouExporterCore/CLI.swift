@@ -56,6 +56,7 @@ public enum CLICommand: Sendable, Equatable {
     case help
     case version
     case login(areaCode: String)
+    case loginWithAppCode(areaCode: String)
     case export(outputPath: String, maxPages: Int)
 }
 
@@ -72,6 +73,7 @@ public enum CLIParser {
             return .version
         case "login":
             var areaCode = "+86"
+            var useAppCode = false
             var index = 1
             while index < args.count {
                 let flag = args[index]
@@ -81,7 +83,13 @@ public enum CLIParser {
                     guard index < args.count else {
                         throw ExporterError.invalidArguments("--area-code requires a value")
                     }
-                    areaCode = args[index]
+                    let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !value.isEmpty, !value.hasPrefix("-") else {
+                        throw ExporterError.invalidArguments("--area-code requires a value")
+                    }
+                    areaCode = value
+                case "--use-app-code":
+                    useAppCode = true
                 case "-h", "--help":
                     return .help
                 default:
@@ -89,7 +97,7 @@ public enum CLIParser {
                 }
                 index += 1
             }
-            return .login(areaCode: areaCode)
+            return useAppCode ? .loginWithAppCode(areaCode: areaCode) : .login(areaCode: areaCode)
 
         case "export":
             var outputPath: String?
@@ -140,13 +148,14 @@ public final class ExporterCLI: Sendable {
     xyz-export - Read-only local Xiaoyuzhou personal record exporter (JSON)
 
     USAGE:
-      xyz-export login [--area-code +86]
+      xyz-export login [--area-code +86] [--use-app-code]
       xyz-export export --output <path> [--max-pages 20]
       xyz-export --help | --version
 
     NOTES:
       - `login` prompts interactively for your phone number and hidden SMS code,
         and stores access/refresh tokens only in a non-synchronizable macOS Keychain item.
+      - `login --use-app-code` verifies a code requested in the Xiaoyuzhou app without sending another SMS.
       - `export` reuses saved Keychain credentials (never triggering SMS), enforces fixed
         read-only Xiaoyuzhou HTTPS endpoints without proxies or redirects, and writes
         versioned JSON atomically (0600) without overwriting existing files.
@@ -193,13 +202,15 @@ public final class ExporterCLI: Sendable {
             io.writeStdout(Self.versionString + "\n")
             return 0
         case .login(let areaCode):
-            return await runLogin(areaCode: areaCode)
+            return await runLogin(areaCode: areaCode, requestSMS: true)
+        case .loginWithAppCode(let areaCode):
+            return await runLogin(areaCode: areaCode, requestSMS: false)
         case .export(let outputPath, let maxPages):
             return await runExport(outputPath: outputPath, maxPages: maxPages)
         }
     }
 
-    private func runLogin(areaCode: String) async -> Int32 {
+    private func runLogin(areaCode: String, requestSMS: Bool) async -> Int32 {
         guard let rawPhone = io.readVisibleLine(prompt: "Phone number (\(areaCode)): ") else {
             io.writeStderr("Error: failed to read phone number from input\n")
             return 1
@@ -210,17 +221,22 @@ public final class ExporterCLI: Sendable {
             return 1
         }
 
-        do {
-            try await client.sendSMSCode(phone: phone, areaCode: areaCode)
-        } catch let err as ExporterError {
-            io.writeStderr("Error: \(err.description)\n")
-            return 1
-        } catch {
-            io.writeStderr("Error: auth.send_code failed\n")
-            return 1
+        if requestSMS {
+            do {
+                try await client.sendSMSCode(phone: phone, areaCode: areaCode)
+            } catch let err as ExporterError {
+                io.writeStderr("Error: \(err.description)\n")
+                if err == .smsSliderRequired {
+                    io.writeStderr("Complete the slider in the Xiaoyuzhou app and request an SMS code.\n")
+                    io.writeStderr("Then run `xyz-export login --use-app-code` with the same area code.\n")
+                }
+                return 1
+            } catch {
+                io.writeStderr("Error: auth.send_code failed\n")
+                return 1
+            }
+            io.writeStderr("SMS verification code requested.\n")
         }
-
-        io.writeStderr("SMS verification code requested.\n")
         guard let rawCode = io.readHiddenLine(prompt: "SMS verification code (hidden): ") else {
             io.writeStderr("Error: failed to read verification code from input\n")
             return 1
