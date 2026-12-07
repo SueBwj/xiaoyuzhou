@@ -1,0 +1,392 @@
+import Foundation
+
+/// Explicit authentication and read-only API client for Xiaoyuzhou.
+/// - SMS login (`sendSMSCode` / `loginWithSMS`) is only invoked by the explicit `login` command.
+/// - Export operations reuse Keychain credentials, perform at most one token refresh per
+///   explicitly expired request, atomically save refreshed credentials before retrying once,
+///   and stop immediately on 403, captcha/challenge, refresh failure, or unreadable credentials.
+public final class XiaoyuzhouClient: Sendable {
+    private let transport: HTTPTransport
+    private let credentialStore: CredentialStore
+    private let deviceIdGenerator: @Sendable () -> String
+    private let clock: @Sendable () -> Date
+
+    public init(
+        transport: HTTPTransport = URLSessionTransport(),
+        credentialStore: CredentialStore = KeychainCredentialStore(),
+        deviceIdGenerator: @escaping @Sendable () -> String = { UUID().uuidString },
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.transport = transport
+        self.credentialStore = credentialStore
+        self.deviceIdGenerator = deviceIdGenerator
+        self.clock = clock
+    }
+
+    // MARK: - Explicit Interactive Login (only triggered by `login`)
+
+    public func sendSMSCode(phone: String, areaCode: String = "+86") async throws {
+        let trimmedPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArea = areaCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty else {
+            throw ExporterError.invalidArguments("phone number must not be empty")
+        }
+        guard !trimmedArea.isEmpty else {
+            throw ExporterError.invalidArguments("area code must not be empty")
+        }
+
+        let payload: [String: String] = [
+            "mobilePhoneNumber": trimmedPhone,
+            "areaCode": trimmedArea,
+        ]
+        let body = try JSONEncoder().encode(payload)
+        let response = try await transport.send(
+            operation: .sendCode,
+            headers: webHeaders(),
+            body: body
+        )
+        try validateAuthResponse(response, operation: .sendCode)
+    }
+
+    public func loginWithSMS(
+        phone: String,
+        verifyCode: String,
+        areaCode: String = "+86"
+    ) async throws {
+        let trimmedPhone = phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = verifyCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArea = areaCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !trimmedCode.isEmpty else {
+            throw ExporterError.invalidArguments("phone number and verification code must not be empty")
+        }
+
+        let payload: [String: String] = [
+            "areaCode": trimmedArea.isEmpty ? "+86" : trimmedArea,
+            "verifyCode": trimmedCode,
+            "mobilePhoneNumber": trimmedPhone,
+        ]
+        let body = try JSONEncoder().encode(payload)
+        let response = try await transport.send(
+            operation: .loginWithSMS,
+            headers: webHeaders(),
+            body: body
+        )
+        let rootObject = try validateAuthResponse(response, operation: .loginWithSMS)
+
+        let dataObj = rootObject?["data"]?.objectValue
+        let accessToken = nonEmptyToken(
+            response.headerValue(forCaseInsensitiveName: "x-jike-access-token")
+                ?? dataObj?["x-jike-access-token"]?.stringValue
+        )
+        let refreshToken = nonEmptyToken(
+            response.headerValue(forCaseInsensitiveName: "x-jike-refresh-token")
+                ?? dataObj?["x-jike-refresh-token"]?.stringValue
+        )
+        guard let accessToken, let refreshToken else {
+            throw ExporterError.invalidResponseShape(operation: AllowedOperation.loginWithSMS.rawValue)
+        }
+
+        let existingDeviceId = try? credentialStore.load()?.deviceId
+        let credentials = StoredCredentials(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            deviceId: existingDeviceId ?? deviceIdGenerator(),
+            savedAt: isoTimestamp(clock())
+        )
+        // Save failure MUST propagate and prevent reporting login success.
+        try credentialStore.save(credentials)
+    }
+
+    // MARK: - Read-only API Requests with Single-Refresh Recovery
+
+    public func loadCredentials() throws -> StoredCredentials {
+        guard let credentials = try credentialStore.load() else {
+            throw ExporterError.notLoggedIn
+        }
+        return credentials
+    }
+
+    public func performRead(
+        operation: AllowedOperation,
+        payload: [String: Any],
+        credentials: inout StoredCredentials
+    ) async throws -> JSONValue {
+        guard operation.isExportReadOperation else {
+            throw ExporterError.disallowedRequest(
+                operation: operation.rawValue,
+                reason: "non_read_operation_in_export"
+            )
+        }
+        let bodyData = try JSONSerialization.data(withJSONObject: payload, options: [])
+
+        let firstResponse = try await transport.send(
+            operation: operation,
+            headers: appHeaders(
+                accessToken: credentials.accessToken,
+                deviceId: credentials.deviceId,
+                contentType: "application/json"
+            ),
+            body: bodyData
+        )
+
+        if isExplicitAuthExpired(firstResponse) {
+            let refreshed = try await refreshCredentials(
+                current: credentials,
+                triggeringOperation: operation
+            )
+            credentials = refreshed
+
+            let retryResponse = try await transport.send(
+                operation: operation,
+                headers: appHeaders(
+                    accessToken: credentials.accessToken,
+                    deviceId: credentials.deviceId,
+                    contentType: "application/json"
+                ),
+                body: bodyData
+            )
+            if isExplicitAuthExpired(retryResponse) {
+                throw ExporterError.authExpired(operation: operation.rawValue)
+            }
+            return try parseReadResponse(retryResponse, operation: operation)
+        }
+
+        return try parseReadResponse(firstResponse, operation: operation)
+    }
+
+    private func refreshCredentials(
+        current: StoredCredentials,
+        triggeringOperation: AllowedOperation
+    ) async throws -> StoredCredentials {
+        var headers = appHeaders(
+            accessToken: current.accessToken,
+            deviceId: current.deviceId,
+            contentType: "application/x-www-form-urlencoded; charset=utf-8"
+        )
+        headers["x-jike-refresh-token"] = current.refreshToken
+
+        let response: HTTPResponseData
+        do {
+            response = try await transport.send(
+                operation: .refreshToken,
+                headers: headers,
+                body: nil
+            )
+        } catch let err as ExporterError {
+            throw err
+        } catch {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+        }
+
+        if let challengeOrForbidden = detectForbiddenOrChallenge(response, operation: .refreshToken) {
+            throw challengeOrForbidden
+        }
+
+        guard (200...299).contains(response.statusCode) else {
+            throw ExporterError.refreshFailed(
+                operation: triggeringOperation.rawValue,
+                status: response.statusCode
+            )
+        }
+
+        let json = try? JSONValue.parse(data: response.body)
+        let obj = json?.objectValue
+        if let success = obj?["success"]?.boolValue, !success {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode)
+        }
+        if let serviceCode = extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: serviceCode)
+        }
+
+        let newAccess = nonEmptyToken(
+            response.headerValue(forCaseInsensitiveName: "x-jike-access-token")
+                ?? obj?["x-jike-access-token"]?.stringValue
+                ?? obj?["data"]?.objectValue?["x-jike-access-token"]?.stringValue
+        )
+        let newRefresh = nonEmptyToken(
+            response.headerValue(forCaseInsensitiveName: "x-jike-refresh-token")
+                ?? obj?["x-jike-refresh-token"]?.stringValue
+                ?? obj?["data"]?.objectValue?["x-jike-refresh-token"]?.stringValue
+        )
+
+        guard let newAccess, let newRefresh else {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+        }
+
+        let updated = StoredCredentials(
+            accessToken: newAccess,
+            refreshToken: newRefresh,
+            deviceId: current.deviceId,
+            savedAt: isoTimestamp(clock())
+        )
+        // Atomically replace full credentials before retrying the read request.
+        try credentialStore.save(updated)
+        return updated
+    }
+
+    // MARK: - Response Classification
+
+    @discardableResult
+    private func validateAuthResponse(
+        _ response: HTTPResponseData,
+        operation: AllowedOperation
+    ) throws -> [String: JSONValue]? {
+        if let err = detectForbiddenOrChallenge(response, operation: operation) {
+            throw err
+        }
+        let parsed = try? JSONValue.parse(data: response.body)
+        let obj = parsed?.objectValue
+        if response.statusCode == 401 || extractServiceCode(obj) == 401 {
+            throw ExporterError.httpFailure(operation: operation.rawValue, status: 401)
+        }
+        guard (200...299).contains(response.statusCode) else {
+            throw ExporterError.httpFailure(operation: operation.rawValue, status: response.statusCode)
+        }
+        if let serviceCode = extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
+            throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: serviceCode)
+        }
+        if let success = obj?["success"]?.boolValue, !success {
+            throw ExporterError.httpFailure(operation: operation.rawValue, status: response.statusCode)
+        }
+        return obj
+    }
+
+    private func parseReadResponse(
+        _ response: HTTPResponseData,
+        operation: AllowedOperation
+    ) throws -> JSONValue {
+        if let err = detectForbiddenOrChallenge(response, operation: operation) {
+            throw err
+        }
+        guard (200...299).contains(response.statusCode) else {
+            throw ExporterError.httpFailure(operation: operation.rawValue, status: response.statusCode)
+        }
+        let parsed: JSONValue
+        do {
+            parsed = try JSONValue.parse(data: response.body)
+        } catch {
+            throw ExporterError.invalidResponseShape(operation: operation.rawValue)
+        }
+        guard let obj = parsed.objectValue else {
+            throw ExporterError.invalidResponseShape(operation: operation.rawValue)
+        }
+        if let serviceCode = extractServiceCode(obj) {
+            if serviceCode == 403 {
+                throw ExporterError.forbidden(operation: operation.rawValue, status: 403)
+            }
+            if serviceCode != 0 && serviceCode != 200 {
+                throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: serviceCode)
+            }
+        }
+        if let success = obj["success"]?.boolValue, !success {
+            throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: response.statusCode)
+        }
+        return parsed
+    }
+
+    private func isExplicitAuthExpired(_ response: HTTPResponseData) -> Bool {
+        if response.statusCode == 401 {
+            return true
+        }
+        if let obj = (try? JSONValue.parse(data: response.body))?.objectValue,
+           extractServiceCode(obj) == 401 {
+            return true
+        }
+        return false
+    }
+
+    private func detectForbiddenOrChallenge(
+        _ response: HTTPResponseData,
+        operation: AllowedOperation
+    ) -> ExporterError? {
+        let obj = (try? JSONValue.parse(data: response.body))?.objectValue
+        let serviceCode = extractServiceCode(obj)
+        let errorTag = (
+            obj?["error"]?.stringValue
+                ?? obj?["type"]?.stringValue
+                ?? obj?["reason"]?.stringValue
+                ?? ""
+        ).lowercased()
+        let msg = (obj?["message"]?.stringValue ?? obj?["msg"]?.stringValue ?? "").lowercased()
+        let combined = "\(errorTag) \(msg)"
+
+        if combined.contains("captcha")
+            || combined.contains("challenge")
+            || combined.contains("geetest")
+            || combined.contains("slider")
+            || combined.contains("滑动")
+            || combined.contains("人机")
+        {
+            return .captchaOrChallenge(operation: operation.rawValue, status: response.statusCode)
+        }
+        if response.statusCode == 403 || serviceCode == 403 {
+            return .forbidden(operation: operation.rawValue, status: 403)
+        }
+        return nil
+    }
+
+    private func extractServiceCode(_ obj: [String: JSONValue]?) -> Int? {
+        guard let codeVal = obj?["code"] else { return nil }
+        return codeVal.intValue
+    }
+
+    private func nonEmptyToken(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    // MARK: - Fixed Header Builders
+
+    private func webHeaders() -> [String: String] {
+        [
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "content-type": "application/json;charset=UTF-8",
+            "origin": "https://podcaster.xiaoyuzhoufm.com",
+            "referer": "https://podcaster.xiaoyuzhoufm.com/",
+            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+        ]
+    }
+
+    private func appHeaders(
+        accessToken: String,
+        deviceId: String,
+        contentType: String
+    ) -> [String: String] {
+        [
+            "Host": "api.xiaoyuzhoufm.com",
+            "User-Agent": "Xiaoyuzhou/2.98.0 (build:2908; iOS 26.2.1)",
+            "Market": "AppStore",
+            "App-BuildNo": "2908",
+            "OS": "ios",
+            "Manufacturer": "Apple",
+            "BundleID": "app.podcast.cosmos",
+            "Connection": "keep-alive",
+            "abtest-info": "{\"old_user_discovery_feed\":\"enable\"}",
+            "Accept-Language": "zh-Hans-CN;q=1.0, zh-Hant-HK;q=0.9",
+            "Model": "iPhone18,1",
+            "app-permissions": "100000",
+            "Accept": "*/*",
+            "Content-Type": contentType,
+            "App-Version": "2.98.0",
+            "WifiConnected": "true",
+            "OS-Version": "26.2.1",
+            "x-custom-xiaoyuzhou-app-dev": "",
+            "x-jike-device-id": deviceId,
+            "x-jike-device-properties": "",
+            "x-jike-access-token": accessToken,
+            "Local-Time": isoTimestamp(clock()),
+            "Timezone": "Asia/Shanghai",
+        ]
+    }
+}
+
+public func isoTimestamp(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: date)
+}
