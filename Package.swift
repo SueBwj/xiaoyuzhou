@@ -18,8 +18,10 @@ let package = Package(
         ),
     ],
     targets: [
+        .target(name: "PrivateTerminal"),
         .target(
-            name: "XiaoyuzhouExporterCore"
+            name: "XiaoyuzhouExporterCore",
+            dependencies: ["PrivateTerminal"]
         ),
         .executableTarget(
             name: "xyz-export",

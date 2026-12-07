@@ -240,7 +240,7 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
 final class FakeTerminalIO: TerminalIO, @unchecked Sendable {
     private let lock = NSLock()
-    private var visibleInputs: [String]
+    let hasPrivateTerminal: Bool
     private var hiddenInputs: [String]
     private var _stdoutText = ""
     private var _stderrText = ""
@@ -264,8 +264,8 @@ final class FakeTerminalIO: TerminalIO, @unchecked Sendable {
         return _hiddenPromptsCount
     }
 
-    init(visibleInputs: [String] = [], hiddenInputs: [String] = []) {
-        self.visibleInputs = visibleInputs
+    init(hiddenInputs: [String] = [], hasPrivateTerminal: Bool = true) {
+        self.hasPrivateTerminal = hasPrivateTerminal
         self.hiddenInputs = hiddenInputs
     }
 
@@ -282,11 +282,7 @@ final class FakeTerminalIO: TerminalIO, @unchecked Sendable {
     }
 
     func readVisibleLine(prompt: String) -> String? {
-        lock.lock()
-        _stderrText += prompt
-        let next = visibleInputs.isEmpty ? nil : visibleInputs.removeFirst()
-        lock.unlock()
-        return next
+        nil
     }
 
     func readHiddenLine(prompt: String) -> String? {

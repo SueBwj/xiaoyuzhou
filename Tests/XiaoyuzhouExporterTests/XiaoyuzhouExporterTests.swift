@@ -89,7 +89,7 @@ struct XiaoyuzhouExporterTests {
         let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
 
         let placeholderPhone = "2025550142"
-        let placeholderCode = "654321"
+        let placeholderCode = "054321"
         let placeholderAccess = "PLACEHOLDER_ACCESS_INITIAL_SECRET"
         let placeholderRefresh = "PLACEHOLDER_REFRESH_INITIAL_SECRET"
 
@@ -107,11 +107,11 @@ struct XiaoyuzhouExporterTests {
             )
         }
 
-        let loginIO = FakeTerminalIO(visibleInputs: [placeholderPhone], hiddenInputs: [placeholderCode])
+        let loginIO = FakeTerminalIO(hiddenInputs: [placeholderPhone, placeholderCode])
         let loginCLI = ExporterCLI(io: loginIO, transport: transport, credentialStore: store)
         let loginExit = await loginCLI.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
         #expect(loginExit == 0)
-        #expect(loginIO.hiddenPromptsCount == 1)
+        #expect(loginIO.hiddenPromptsCount == 2)
 
         // ultrazg/xyz#31 documents the App request contract independently of the allowlist.
         let requests = MockURLProtocol.recordedRequests()
@@ -177,7 +177,7 @@ struct XiaoyuzhouExporterTests {
     func smsSliderStopsWithAppInstructions(includeMessage: Bool) async throws {
         let store = KeychainCredentialStore(operations: FakeSecItemClient())
         let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
-        let io = FakeTerminalIO(visibleInputs: ["2025550142"])
+        let io = FakeTerminalIO(hiddenInputs: ["2025550142"])
         let cli = ExporterCLI(io: io, transport: transport, credentialStore: store)
 
         // ultrazg/xyz#32 observed HTTP 400/code 1003; guidance must not depend on the accompanying message.
@@ -189,7 +189,7 @@ struct XiaoyuzhouExporterTests {
         let status = await cli.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
         #expect(status == 1)
         #expect(MockURLProtocol.recordedRequests().map(\.url) == [AllowedOperation.sendCode.url])
-        #expect(io.hiddenPromptsCount == 0)
+        #expect(io.hiddenPromptsCount == 1)
         #expect(io.stdoutText.isEmpty)
         #expect(io.stderrText.contains("Complete the slider in the Xiaoyuzhou app"))
         #expect(io.stderrText.contains("xyz-export login --use-app-code"))
@@ -201,7 +201,7 @@ struct XiaoyuzhouExporterTests {
     func loginWithAppCodeDoesNotRequestSMS() async throws {
         let store = KeychainCredentialStore(operations: FakeSecItemClient())
         let transport = URLSessionTransport(protocolClasses: [MockURLProtocol.self])
-        let io = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["654321"])
+        let io = FakeTerminalIO(hiddenInputs: ["2025550142", "654321"])
         let cli = ExporterCLI(io: io, transport: transport, credentialStore: store)
 
         // ultrazg/xyz#31 verified that an App-issued SMS code returns both tokens in response headers.
@@ -214,7 +214,7 @@ struct XiaoyuzhouExporterTests {
 
         let status = await cli.run(arguments: ["xyz-export", "login", "--use-app-code", "--area-code", "+1"])
         #expect(status == 0)
-        #expect(io.hiddenPromptsCount == 1)
+        #expect(io.hiddenPromptsCount == 2)
         #expect(!io.stderrText.contains("SMS verification code requested"))
         #expect(MockURLProtocol.recordedRequests().map(\.url) == [AllowedOperation.loginWithSMS.url])
         let saved = try #require(try store.load())
@@ -231,7 +231,7 @@ struct XiaoyuzhouExporterTests {
         MockURLProtocol.reset { _ in
             .response(status: 400, headers: [:], body: jsonData(["message": "验证码错误"]))
         }
-        let wrongIO = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["000000"])
+        let wrongIO = FakeTerminalIO(hiddenInputs: ["2025550142", "000000"])
         let cli = ExporterCLI(io: wrongIO, transport: transport, credentialStore: store)
         let wrongExit = await cli.run(arguments: ["xyz-export", "login", "--use-app-code", "--area-code", "+1"])
         #expect(wrongExit == 1)
@@ -253,7 +253,7 @@ struct XiaoyuzhouExporterTests {
                 body: jsonData(["data": ["user": ["uid": "u1"]]])
             )
         }
-        let saveFailIO = FakeTerminalIO(visibleInputs: ["2025550142"], hiddenInputs: ["123456"])
+        let saveFailIO = FakeTerminalIO(hiddenInputs: ["2025550142", "123456"])
         let saveFailCLI = ExporterCLI(io: saveFailIO, transport: transport, credentialStore: store)
         let saveFailExit = await saveFailCLI.run(arguments: ["xyz-export", "login", "--area-code", "+1"])
         #expect(saveFailExit != 0)
