@@ -128,3 +128,24 @@ enum History {
         return (value, snapshot.coverage == "complete" ? 0 : 1)
     }
 }
+
+extension History {
+    static func summary(_ args: [String]) throws -> (Value, Int32) {
+        guard args.count == 4, args[0] == "history", args[1] == "summary", args[2] == "--input", !args[3].isEmpty, !args[3].hasPrefix("--"), args[3].range(of: "^[A-Za-z][A-Za-z0-9+.-]*:", options: .regularExpression) == nil else { throw Failure.invalid("--input requires a local file") }
+        let snapshot = try HistorySnapshot.load(path: args[3])
+        func counts(_ ids: [String?]) -> (Int, Int, Int) {
+            var seen = Set<String>()
+            var missing = 0
+            var duplicates = 0
+            for id in ids {
+                guard let id = id?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { missing += 1; continue }
+                if !seen.insert(id).inserted { duplicates += 1 }
+            }
+            return (seen.count, missing, duplicates)
+        }
+        let episodes = counts(snapshot.history.map(\.eid))
+        let podcasts = counts(snapshot.history.map(\.pid))
+        let value: Value = .object([("source", .string("local_export")), ("exported_at", .string(snapshot.exportedAt)), ("local_history_count", .integer(snapshot.history.count)), ("distinct_episode_count", .integer(episodes.0)), ("missing_episode_id_count", .integer(episodes.1)), ("duplicate_episode_id_count", .integer(episodes.2)), ("distinct_podcast_count", .integer(podcasts.0)), ("missing_podcast_id_count", .integer(podcasts.1)), ("duplicate_podcast_id_count", .integer(podcasts.2)), ("history_coverage", .string(snapshot.coverage))])
+        return (value, snapshot.coverage == "complete" ? 0 : 1)
+    }
+}

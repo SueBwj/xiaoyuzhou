@@ -82,3 +82,8 @@ For an agent that supports on-demand skills, copy `skills/xiaoyuzhou` into its s
 ## Login verification
 
 The QR state machine is exercised with an injected offline transport only. The executable does not accept `login --qr` or contact QR authentication endpoints.
+
+`xyz-axi history summary --input <file>` summarizes only rows in an explicit local
+export. It reports distinct episode and podcast IDs, missing IDs, repeated ID
+occurrences after the first, and history coverage. Counts are not account totals;
+no listening duration or date is inferred. Partial or unknown coverage exits 1.
