@@ -20,7 +20,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "PrivateTerminal"),
-        .target(name: "XYZAXICore"),
+        .target(name: "XYZAXICore", dependencies: ["XiaoyuzhouExporterCore"]),
         .executableTarget(name: "xyz-axi", dependencies: ["XYZAXICore"]),
         .target(
             name: "XiaoyuzhouExporterCore",

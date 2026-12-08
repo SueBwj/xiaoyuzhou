@@ -19,7 +19,7 @@ swift test
 
 ## Offline AXI interface
 
-`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript or export files and does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
+`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript or export files, and offers a synthetic offline login demonstration. It does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
 
 Build and install the executable locally:
 
@@ -33,7 +33,11 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure or incomplete history coverage, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login or network data-reading commands are available in this interface.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure or incomplete history coverage, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No real login or network data-reading commands are available in this interface.
+
+### Synthetic offline login
+
+`xyz-axi auth login --offline [--format toon|json]` establishes a synthetic session in private temporary storage, then removes it before returning. Success describes only this invocation; ordinary commands cannot reuse the session. It never accepts credentials or contacts a service. Missing `--offline` and other invalid arguments are rejected before storage is created.
 
 ### Local history
 
