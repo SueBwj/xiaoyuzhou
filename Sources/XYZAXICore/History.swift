@@ -57,8 +57,10 @@ public struct HistorySnapshot: Decodable, Sendable {
         case ambiguous
         case matched(Progress)
     }
-    public func progress(forEpisodeID id: String?) -> ProgressMatch {
-        guard let key = id?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty, let matches = progressIndex[key] else { return .missing }
+    public func progress(forEpisodeID id: String?, exact: Bool = false) -> ProgressMatch {
+        guard let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .missing }
+        let key = exact ? id : id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let matches = progressIndex[key] else { return .missing }
         guard matches.count == 1, let progress = matches.first else { return .ambiguous }
         return .matched(progress)
     }
@@ -84,28 +86,29 @@ public struct HistorySnapshot: Decodable, Sendable {
 
 enum History {
     enum Failure: Error { case invalid(String), io(String) }
-    struct Request { let input: String; let limit: Int; let fields: [String] }
+    struct Request { let input: String; let limit: Int; let fields: [String]; let exactID: Bool }
     static let allowed = ["eid", "title", "podcast_title", "progress_seconds", "progress_status"]
     static func parse(_ args: [String]) throws -> Request {
-        guard args.count >= 2, args[0] == "history", args[1] == "list" else { throw Failure.invalid("Unknown command") }
+        guard args.count >= 2, args[0] == "history", ["list", "recent"].contains(args[1]) else { throw Failure.invalid("Unknown command") }
+        let recent = args[1] == "recent"
         var flags: [String: String] = [:]
         var i = 2
         while i < args.count {
             let flag = args[i]
-            guard ["--input", "--limit", "--fields"].contains(flag), flags[flag] == nil, i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") else { throw Failure.invalid("Invalid option or missing value") }
+            guard (recent ? ["--input", "--fields"] : ["--input", "--limit", "--fields"]).contains(flag), flags[flag] == nil, i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") else { throw Failure.invalid("Invalid option or missing value") }
             flags[flag] = args[i + 1]; i += 2
         }
         guard let input = flags["--input"], input.range(of: "^[A-Za-z][A-Za-z0-9+.-]*:", options: .regularExpression) == nil else { throw Failure.invalid("--input requires a local file") }
         let limit: Int
-        if let raw = flags["--limit"] { guard let value = Int(raw), (1...100).contains(value) else { throw Failure.invalid("--limit requires 1 to 100") }; limit = value } else { limit = 20 }
+        if let raw = flags["--limit"] { guard let value = Int(raw), (1...100).contains(value) else { throw Failure.invalid("--limit requires 1 to 100") }; limit = value } else { limit = recent ? 1 : 20 }
         let fields = flags["--fields"].map { $0.components(separatedBy: ",") } ?? allowed
         guard !fields.isEmpty, Set(fields).count == fields.count, fields.allSatisfy(allowed.contains) else { throw Failure.invalid("Invalid --fields") }
-        return Request(input: input, limit: limit, fields: fields)
+        return Request(input: input, limit: limit, fields: fields, exactID: recent)
     }
     static func run(_ request: Request) throws -> (Value, Int32) {
         let snapshot = try HistorySnapshot.load(path: request.input)
         let rows: [Value] = snapshot.history.prefix(request.limit).map { row in
-            let match = snapshot.progress(forEpisodeID: row.eid)
+            let match = snapshot.progress(forEpisodeID: row.eid, exact: request.exactID)
             let progress: HistorySnapshot.Progress?
             let status: String
             if case .matched(let found) = match {
