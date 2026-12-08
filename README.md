@@ -17,6 +17,26 @@ swift build
 swift test
 ```
 
+## Offline AXI interface
+
+`xyz-axi` is a separate offline executable. It does not access an account, Keychain, podcast data, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
+
+Build and install the executable locally:
+
+```sh
+swift build -c release --product xyz-axi
+mkdir -p "$HOME/.local/bin"
+cp "$(swift build -c release --show-bin-path)/xyz-axi" "$HOME/.local/bin/xyz-axi"
+xyz-axi
+xyz-axi --help
+xyz-axi --format json
+xyz-axi --version
+```
+
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an output failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login, data-reading, or transcript commands are available in this interface yet.
+
+For an agent that supports on-demand skills, copy `skills/xiaoyuzhou` into its skill directory. No session hook is installed. See [compatibility](docs/compatibility.md), [API research](docs/api-research.md), and the [capability ledger](docs/endpoints.yaml) for scope and evidence.
+
 ## Usage
 
 1. To request a code and sign in interactively, run:
