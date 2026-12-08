@@ -12,10 +12,6 @@ let package = Package(
             name: "XiaoyuzhouExporterCore",
             targets: ["XiaoyuzhouExporterCore"]
         ),
-        .executable(
-            name: "xyz-export",
-            targets: ["xyz-export"]
-        ),
         .executable(name: "xyz-axi", targets: ["xyz-axi"]),
     ],
     targets: [
@@ -25,10 +21,6 @@ let package = Package(
         .target(
             name: "XiaoyuzhouExporterCore",
             dependencies: ["PrivateTerminal"]
-        ),
-        .executableTarget(
-            name: "xyz-export",
-            dependencies: ["XiaoyuzhouExporterCore"]
         ),
         .testTarget(
             name: "XiaoyuzhouExporterTests",
