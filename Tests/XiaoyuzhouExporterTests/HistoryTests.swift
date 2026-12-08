@@ -26,7 +26,7 @@ struct HistoryTests {
     func snapshot(_ coverage: String = "exhausted", _ state: String = "exhausted") -> Data {
         Data("""
         {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z",
-         "metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":3,"hasMoreState":"\(state)","stopReason":"\(coverage)"}}},
+         "metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":3,"hasMore":\(state == "exhausted" ? "false" : "null"),"hasMoreState":"\(state)","stopReason":"\(coverage)"}}},
          "records":{"playHistory":[{"eid":"ep-a","title":"First episode","podcastTitle":"A show"},{"eid":"ep-b","title":"Second episode"},{"eid":"ep-a","title":"First episode"}],
          "episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":0,"fieldStates":{"progressSeconds":"present"}},{"eid":"ep-b","recordStatus":"not_returned"}]}}
         """.utf8)
@@ -84,9 +84,49 @@ struct HistoryTests {
             #expect(toon.output.contains("rows[3]{eid}:\n  ep-a\n  ep-b\n  ep-a\n"))
         }
     }
+    @Test func trimmedIDAndExactIntegerProgress() throws {
+        let data = Data("""
+        {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":1,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"  ep-a  "}],"episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":9007199254740993,"fieldStates":{"progressSeconds":"present"}}]}}
+        """.utf8)
+        try withFile(data) { file in
+            let snapshot = try HistorySnapshot.load(path: file.path)
+            #expect(snapshot.progress(forEpisodeID: "  ep-a  ")?.progressSeconds == 9_007_199_254_740_993)
+            for format in ["toon", "json"] {
+                let result = CLI.run(["history", "list", "--input", file.path, "--format", format])
+                #expect(result.exitCode == 0)
+                #expect(result.output.contains("9007199254740993"))
+                #expect(result.output.contains("  ep-a  "))
+            }
+        }
+    }
+    @Test func limitsApplyToValidHistory() throws {
+        let rows = (0..<101).map { ["eid": "episode-\($0)"] }
+        let object: [String: Any] = ["schemaVersion": "1.0.0", "exportedAt": "2026-01-02T00:00:00Z", "metadata": ["sources": ["playHistory": ["pagesSucceeded": 1, "rowCount": 101, "hasMore": false, "hasMoreState": "exhausted", "stopReason": "exhausted"]]], "records": ["playHistory": rows, "episodeProgress": []]]
+        try withFile(JSONSerialization.data(withJSONObject: object)) { file in
+            for (options, expected) in [([String](), 20), (["--limit", "100"], 100)] {
+                let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"] + options)
+                let output = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+                #expect(result.exitCode == 0)
+                #expect((output["rows"] as? [Any])?.count == expected)
+                #expect(output["truncated"] as? Bool == true)
+            }
+        }
+    }
+    @Test func missingAndContradictoryCoverageRemainUnknown() throws {
+        let input = String(decoding: snapshot(), as: UTF8.self)
+        for text in [input.replacingOccurrences(of: "\"rowCount\":3,", with: ""), input.replacingOccurrences(of: "\"hasMore\":false", with: "\"hasMore\":true"), input.replacingOccurrences(of: "\"stopReason\":\"exhausted\"", with: "\"stopReason\":\"exhausted\",\"error\":{}") ] {
+            try withFile(Data(text.utf8)) { file in
+                let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"])
+                let output = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+                #expect(result.exitCode == 1)
+                #expect(output["history_coverage"] as? String == "unknown")
+                #expect((output["rows"] as? [Any])?.count == 3)
+            }
+        }
+    }
     @Test func missingNullAndFailedProgressRemainDistinct() throws {
         let data = Data("""
-        {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":3,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"a"},{"eid":"b"},{"eid":"c"}],"episodeProgress":[{"eid":"a","recordStatus":"returned","fieldStates":{"progressSeconds":"missing"}},{"eid":"b","recordStatus":"returned","progressSeconds":null,"fieldStates":{"progressSeconds":"explicit_null"}},{"eid":"c","recordStatus":"unverified_request_failed"}]}}
+        {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":3,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"a"},{"eid":"b"},{"eid":"c"}],"episodeProgress":[{"eid":"a","recordStatus":"returned","fieldStates":{"progressSeconds":"missing"}},{"eid":"b","recordStatus":"returned","progressSeconds":null,"fieldStates":{"progressSeconds":"explicit_null"}},{"eid":"c","recordStatus":"unverified_request_failed"}]}}
         """.utf8)
         try withFile(data) { file in
             let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"])
@@ -99,7 +139,7 @@ struct HistoryTests {
     }
     @Test func completeEmptyAndUnknownCoverage() throws {
         let empty = Data("""
-        {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":0,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[],"episodeProgress":[]}}
+        {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":0,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[],"episodeProgress":[]}}
         """.utf8)
         try withFile(empty) { file in
             let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"])
@@ -128,8 +168,11 @@ struct HistoryTests {
             try FileManager.default.createSymbolicLink(at: parentLink, withDestinationURL: file.deletingLastPathComponent())
             #expect(CLI.run(["history", "list", "--input", parentLink.appendingPathComponent("export.json").path]).exitCode == 1)
             #expect(CLI.run(["history", "list", "--input", file.deletingLastPathComponent().path]).exitCode == 1)
+            #expect(CLI.run(["history", "list", "--input", file.path + "/"]).exitCode == 1)
+            #expect(CLI.run(["history", "list", "--input", file.path, "--limit", "101"]).exitCode == 2)
+            #expect(CLI.run(["history", "list"]).exitCode == 2)
         }
-        try withFile(Data(repeating: 32, count: 10 * 1024 * 1024 + 1)) { file in
+        try withFile(snapshot() + Data(repeating: 32, count: 10 * 1024 * 1024)) { file in
             #expect(CLI.run(["history", "list", "--input", file.path]).exitCode == 1)
         }
         try withFile(Data("secret invalid JSON".utf8)) { file in
@@ -138,7 +181,6 @@ struct HistoryTests {
             #expect(!result.output.contains("secret"))
         }
         #expect(CLI.run(["history", "list", "--input", "https://example.test/a"]).exitCode == 2)
-        #expect(CLI.run(["history", "list", "--limit", "101"]).exitCode == 2)
         try withFile(Data(String(decoding: snapshot(), as: UTF8.self).replacingOccurrences(of: "1.0.0", with: "2.0.0").utf8)) { file in
             #expect(CLI.run(["history", "list", "--input", file.path]).exitCode == 1)
         }

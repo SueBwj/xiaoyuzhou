@@ -16,10 +16,13 @@ public struct HistorySnapshot: Decodable, Sendable {
         public let fieldStates: Fields?
     }
     public struct Source: Decodable, Sendable {
-        public let pagesSucceeded: Int
-        public let rowCount: Int
-        public let hasMoreState: String
-        public let stopReason: String
+        public struct SourceError: Decodable, Sendable {}
+        public let pagesSucceeded: Int?
+        public let rowCount: Int?
+        public let hasMore: Bool?
+        public let hasMoreState: String?
+        public let stopReason: String?
+        public let error: SourceError?
     }
     private struct Records: Decodable { let playHistory: [HistoryRow]; let episodeProgress: [Progress] }
     private struct Sources: Decodable { let playHistory: Source? }
@@ -38,27 +41,22 @@ public struct HistorySnapshot: Decodable, Sendable {
         let records = try container.decode(Records.self, forKey: .records)
         history = records.playHistory
         progress = records.episodeProgress
-        source = try container.decodeIfPresent(Metadata.self, forKey: .metadata)?.sources.playHistory
+        source = (try? container.decode(Metadata.self, forKey: .metadata))?.sources.playHistory
     }
     public var coverage: String {
-        guard let source, source.rowCount == history.count, source.pagesSucceeded >= 0 else { return "unknown" }
-        if source.stopReason == "exhausted" && source.hasMoreState == "exhausted" && source.pagesSucceeded > 0 { return "complete" }
-        if ["max_pages_reached", "cursor_anomaly", "shape_anomaly", "request_failed"].contains(source.stopReason) { return "partial" }
+        guard let source, source.rowCount == history.count, let pages = source.pagesSucceeded, pages >= 0, let stop = source.stopReason, let state = source.hasMoreState else { return "unknown" }
+        if stop == "exhausted", state == "exhausted", source.hasMore == false, source.error == nil, pages > 0 { return "complete" }
+        if stop == "max_pages_reached", state == "more_available", source.hasMore == true, source.error == nil { return "partial" }
+        if ["cursor_anomaly", "shape_anomaly", "request_failed"].contains(stop), state == "unknown", source.hasMore == nil { return "partial" }
         return "unknown"
     }
+    public func progress(forEpisodeID id: String?) -> Progress? {
+        guard let key = id?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        let matches = progress.filter { $0.eid == key }
+        return matches.count == 1 ? matches.first : nil
+    }
     public static func load(path: String) throws -> HistorySnapshot {
-        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard !components.isEmpty else { throw History.Failure.io("Cannot open input file") }
-        var directory = open(path.hasPrefix("/") ? "/" : ".", O_RDONLY | O_DIRECTORY)
-        guard directory >= 0 else { throw History.Failure.io("Cannot open input file") }
-        for component in components.dropLast() {
-            let next = openat(directory, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-            _ = close(directory)
-            guard next >= 0 else { throw History.Failure.io("Cannot open input file") }
-            directory = next
-        }
-        let fd = openat(directory, components.last!, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
-        _ = close(directory)
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
         guard fd >= 0 else { throw History.Failure.io("Cannot open input file") }
         defer { _ = close(fd) }
         var info = stat()
@@ -99,13 +97,10 @@ enum History {
     }
     static func run(_ request: Request) throws -> (Value, Int32) {
         let snapshot = try HistorySnapshot.load(path: request.input)
-        let progressByID = Dictionary(grouping: snapshot.progress, by: \.eid)
         let rows: [Value] = snapshot.history.prefix(request.limit).map { row in
-            let matches = row.eid.flatMap { progressByID[$0] } ?? []
-            let progress = matches.count == 1 ? matches.first : nil
+            let progress = snapshot.progress(forEpisodeID: row.eid)
             let status: String
-            if matches.count > 1 { status = "ambiguous" }
-            else if let progress {
+            if let progress {
                 if progress.recordStatus == "returned" {
                     let field = progress.fieldStates?.progressSeconds ?? "unknown"
                     if field == "present" { status = progress.progressSeconds.map { $0 >= 0 ? "present" : "unknown" } ?? "unknown" }
@@ -114,7 +109,7 @@ enum History {
                     status = ["not_returned", "unverified_request_failed", "rejected_anomaly"].contains(progress.recordStatus) ? progress.recordStatus : "unknown"
                 }
             } else { status = "unknown" }
-            let values: [String: Value] = ["eid": row.eid.map(Value.string) ?? .null, "title": row.title.map(Value.string) ?? .null, "podcast_title": row.podcastTitle.map(Value.string) ?? .null, "progress_seconds": (status == "present" ? progress?.progressSeconds.map { .number(Double($0)) } : nil) ?? .null, "progress_status": .string(status)]
+            let values: [String: Value] = ["eid": row.eid.map(Value.string) ?? .null, "title": row.title.map(Value.string) ?? .null, "podcast_title": row.podcastTitle.map(Value.string) ?? .null, "progress_seconds": (status == "present" ? progress?.progressSeconds.map { .integer($0) } : nil) ?? .null, "progress_status": .string(status)]
             return .object(request.fields.map { ($0, values[$0]!) })
         }
         let value: Value = .object([("source", .string("local_export")), ("exported_at", .string(snapshot.exportedAt)), ("returned", .number(Double(rows.count))), ("local_history_count", .number(Double(snapshot.history.count))), ("truncated", .bool(snapshot.history.count > rows.count)), ("history_coverage", .string(snapshot.coverage)), ("rows", .array(rows))])

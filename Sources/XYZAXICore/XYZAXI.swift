@@ -5,6 +5,7 @@ public indirect enum Value: Equatable, Sendable {
     case array([Value])
     case string(String)
     case number(Double)
+    case integer(Int)
     case bool(Bool)
     case null
 
@@ -15,6 +16,7 @@ public indirect enum Value: Equatable, Sendable {
         case let (.array(a), .array(b)): return a == b
         case let (.string(a), .string(b)): return a == b
         case let (.number(a), .number(b)): return a == b
+        case let (.integer(a), .integer(b)): return a == b
         case let (.bool(a), .bool(b)): return a == b
         case (.null, .null): return true
         default: return false
@@ -27,6 +29,7 @@ public indirect enum Value: Equatable, Sendable {
         case .array(let values): return values.map(\.json)
         case .string(let value): return value
         case .number(let value): return value
+        case .integer(let value): return value
         case .bool(let value): return value
         case .null: return NSNull()
         }
@@ -71,6 +74,7 @@ public enum Renderer {
     private static func scalar(_ value: Value) -> String {
         switch value {
         case .string(let value): return text(value)
+        case .integer(let number): return String(number)
         case .number(let number):
             if !number.isFinite { return "null" }
             if number == 0 { return "0" }

@@ -16,6 +16,11 @@ capabilities:
     evidence: candidate_protocol
     status: unsupported
     live_verification: not_run
+  local_history_list:
+    evidence: project_design
+    status: enabled
+    scope: explicit local 1.0.0 export only
+    live_verification: not_run
   local_transcript_view_search_export:
     evidence: project_design
     status: enabled
