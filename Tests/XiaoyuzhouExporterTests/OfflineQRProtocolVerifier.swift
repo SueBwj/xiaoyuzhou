@@ -2,8 +2,8 @@ import Foundation
 @testable import XiaoyuzhouExporterCore
 
 /// Closed allowlist for the isolated offline QR protocol verification harness.
-/// Kept strictly in test code so QR login never enters shipped `xyz-export` commands
-/// or expands production `AllowedOperation` before legal client scope and real session proof exist.
+/// Kept in test code so QR login does not expand the retained library's
+/// `AllowedOperation` before legal client scope and real session proof exist.
 enum OfflineQRAuthOperation: String, CaseIterable, Sendable {
     case createSession = "qr.create_session"
     case pollSession = "qr.poll_session"
