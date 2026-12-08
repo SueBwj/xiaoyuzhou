@@ -16,7 +16,8 @@ capabilities:
     evidence: candidate_protocol
     status: unsupported
     live_verification: not_run
-  transcript_search_export:
+  local_transcript_view_search_export:
     evidence: project_design
-    status: unsupported
+    status: enabled
+    scope: explicit local JSON files only
     live_verification: not_run
