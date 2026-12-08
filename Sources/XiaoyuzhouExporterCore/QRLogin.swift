@@ -14,6 +14,17 @@ protocol QRLoginPresentation: Sendable {
     func confirmReplacement() async -> Bool
 }
 
+struct QRSessionSnapshot: Sendable {
+    let revision: String
+    let credentials: StoredCredentials?
+}
+
+// Revisions must change on every replacement and logout, including when both snapshots are empty.
+protocol QRConditionalCredentialStore: Sendable {
+    func snapshot() throws -> QRSessionSnapshot
+    func commit(_ credentials: StoredCredentials, ifRevisionIs revision: String) throws -> Bool
+}
+
 actor QRLogin {
     struct Ticket: Sendable {
         let sessionID: String
@@ -55,14 +66,21 @@ actor QRLogin {
         self.wallClock = wallClock
     }
 
-    func run(store: CredentialStore, presentation: QRLoginPresentation) async throws {
+    func run(store: CredentialStore, presentation: QRLoginPresentation,
+             conditionalStore: (any QRConditionalCredentialStore)? = nil) async throws {
         guard active == nil else { throw Failure.busy }
         try Task.checkCancellation()
         let generation = UUID()
         active = generation
         defer { active = nil }
 
-        let original = try store.load()
+        let snapshot = try conditionalStore?.snapshot()
+        let original: StoredCredentials?
+        if let snapshot {
+            original = snapshot.credentials
+        } else {
+            original = try store.load()
+        }
         let start = now()
         let localDeadline = start.advanced(by: .seconds(120))
         try check(generation, deadline: localDeadline)
@@ -110,11 +128,17 @@ actor QRLogin {
                     try check(generation, deadline: deadline)
                     guard confirmed else { throw Failure.replacementDeclined }
                 }
-                guard try store.load() == original else { throw Failure.credentialsChanged }
                 let credentials = tokens.credentials(deviceID: deviceID, clock: wallClock)
-                // No suspension between checking this generation and committing its credentials.
                 try check(generation, deadline: deadline)
-                try store.save(credentials)
+                if let conditionalStore, let snapshot {
+                    guard try conditionalStore.commit(credentials, ifRevisionIs: snapshot.revision) else {
+                        throw Failure.credentialsChanged
+                    }
+                } else {
+                    guard try store.load() == original else { throw Failure.credentialsChanged }
+                    try check(generation, deadline: deadline)
+                    try store.save(credentials)
+                }
                 return
             }
         }
