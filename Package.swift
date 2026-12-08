@@ -16,9 +16,12 @@ let package = Package(
             name: "xyz-export",
             targets: ["xyz-export"]
         ),
+        .executable(name: "xyz-axi", targets: ["xyz-axi"]),
     ],
     targets: [
         .target(name: "PrivateTerminal"),
+        .target(name: "XYZAXICore"),
+        .executableTarget(name: "xyz-axi", dependencies: ["XYZAXICore"]),
         .target(
             name: "XiaoyuzhouExporterCore",
             dependencies: ["PrivateTerminal"]
@@ -29,7 +32,7 @@ let package = Package(
         ),
         .testTarget(
             name: "XiaoyuzhouExporterTests",
-            dependencies: ["XiaoyuzhouExporterCore"]
+            dependencies: ["XiaoyuzhouExporterCore", "XYZAXICore"]
         ),
     ]
 )

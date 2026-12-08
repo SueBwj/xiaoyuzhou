@@ -1,0 +1,22 @@
+# Offline stage; these are evidence categories, not enabled network routes.
+review_date: 2026-12-08
+live_public: not_run
+live_account_read: not_run
+live_account_write: not_run
+capabilities:
+  offline_home_help_version:
+    evidence: project_design
+    status: enabled
+    scope: local CLI only
+  episode_subscription_history_recommendation_stats_queue_transcript_comments:
+    evidence: reference_implementation
+    status: unsupported
+    live_verification: not_run
+  search_podcast_subscription_list_comment_replies:
+    evidence: candidate_protocol
+    status: unsupported
+    live_verification: not_run
+  transcript_search_export:
+    evidence: project_design
+    status: unsupported
+    live_verification: not_run
