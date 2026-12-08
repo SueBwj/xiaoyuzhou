@@ -151,6 +151,10 @@ public final class XiaoyuzhouClient: Sendable {
             body: bodyData
         )
 
+        // The offline coordination path rejects challenges before expiry without changing legacy exports.
+        if refreshClaimStore != nil, let blocked = detectForbiddenOrChallenge(firstResponse, operation: operation) {
+            throw blocked
+        }
         if isExplicitAuthExpired(firstResponse) {
             let refreshed = try await refreshCredentials(
                 current: credentials,

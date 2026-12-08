@@ -3,7 +3,7 @@ import Foundation
 import XYZAXICore
 
 signal(SIGPIPE, SIG_IGN)
-let result = CLI.run(Array(CommandLine.arguments.dropFirst()))
+let result = await CLI.runAsync(Array(CommandLine.arguments.dropFirst()))
 let bytes = Array(result.output.utf8)
 var offset = 0
 while offset < bytes.count {

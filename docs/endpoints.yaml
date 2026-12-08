@@ -16,6 +16,11 @@ capabilities:
     evidence: candidate_protocol
     status: unsupported
     live_verification: not_run
+  synthetic_offline_login:
+    evidence: project_design
+    status: enabled
+    scope: synthetic session for current invocation only
+    live_verification: not_run
   local_history_list:
     evidence: project_design
     status: enabled
