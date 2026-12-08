@@ -39,6 +39,8 @@ The default structured output is TOON 4.4.0; `--format json` selects equivalent 
 
 `xyz-axi history list --input export.json` reads an existing 1.0.0 export without changing it. It retains file order and duplicates, and shows matching saved progress without treating unknown values as zero. The result identifies the local snapshot, file row count, display truncation, and history-source coverage; the file count is not an account total. Partial or unknown history coverage returns available rows and exits 1. `--limit` defaults to 20 and accepts 1–100; `--fields` selects comma-separated `eid`, `title`, `podcast_title`, `progress_seconds`, and `progress_status`. Input must be a regular file, with no symbolic links in its path, at most 10 MiB. No network lookup or account access occurs.
 
+`xyz-axi history recent --input export.json` shows only the first history row in file order and any matching saved progress, with the same snapshot and coverage fields. An empty snapshot returns no rows; a missing ID or progress does not select a later row or become zero. It accepts `--fields` but not `--limit`.
+
 ### Local transcripts
 
 Provide a local UTF-8 JSON array of objects with nonnegative integer `startMs` (milliseconds) and `text` fields. Input must be a regular file, not a symbolic link, and is limited to 10 MiB. Segments are sorted, equal timestamps are merged in input order, and empty or control-only text is removed. No URL is fetched. For example:
