@@ -1,14 +1,6 @@
 # xiaoyuzhou
 
-macOS local read-only personal record exporter for Xiaoyuzhou (`xyz-export`).
-
-## Scope & Guarantees
-
-- **Read-only local CLI**: Exports subscriptions, collected episodes, collected comments, playback history, and per-episode playback progress into a single private (`0600`) JSON file.
-- **Explicit interactive login**: `login` requires a local interactive terminal and hides both the phone number and SMS code. If Xiaoyuzhou requires a slider, request the code in the official app and use `login --use-app-code`. The CLI saves tokens in a dedicated non-synchronizable macOS Keychain item only after verification succeeds.
-- **Credential reuse & single-refresh**: `export` reuses saved Keychain credentials without sending SMS, refreshes at most once on explicit token expiry (`401`), atomically replaces full credentials before retrying once, and stops on `403`, challenges, unreadable credentials, or refresh failure.
-- **Locked-down HTTPS transport**: Allows only fixed `POST` endpoints on `api.xiaoyuzhoufm.com` (login, refresh, and five read queries), with proxies and HTTP redirects disabled.
-- **Honest boundaries**: Distinguishes `0` seconds from missing fields, explicit `null`, unreturned rows, and failed requests; marks `favoriteEpisodes` as single-request unknown boundary; never claims to be a full account backup.
+`xyz-axi` is an offline macOS command-line interface for explicitly supplied Xiaoyuzhou history snapshots and transcripts. It also offers a synthetic offline login demonstration; it does not access an account, Keychain, or the network.
 
 ## Build & Test
 
@@ -19,7 +11,7 @@ swift test
 
 ## Offline AXI interface
 
-`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript or export files, and offers a synthetic offline login demonstration. It does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
+The package targets macOS 14 or later.
 
 Build and install the executable locally:
 
@@ -61,35 +53,10 @@ Time bounds are seconds and the interval is `[from,to)`. View defaults to the fi
 
 For an agent that supports on-demand skills, copy `skills/xiaoyuzhou` into its skill directory. No session hook is installed. See [compatibility](docs/compatibility.md), [API research](docs/api-research.md), and the [capability ledger](docs/endpoints.yaml) for scope and evidence.
 
-## Usage
+### History summary
 
-1. To request a code and sign in interactively, run:
+`xyz-axi history summary --input <file>` summarizes only rows in an explicit local export. It reports distinct episode and podcast IDs, missing IDs, repeated ID occurrences after the first, and history coverage. Counts are not account totals; no listening duration or date is inferred. Partial or unknown coverage exits 1.
 
-   ```sh
-   swift run xyz-export login
-   ```
+## Legacy snapshot compatibility
 
-   If the CLI reports a slider challenge, request a code for your existing account in the official Xiaoyuzhou app and complete the slider there. Enter the code in the CLI rather than submitting it in the app:
-
-   ```sh
-   swift run xyz-export login --use-app-code
-   ```
-
-   This command verifies the code without requesting another SMS. Use `--area-code` if your number's area code is not `+86`.
-
-   If SMS verification fails, the CLI reports the HTTP status and any numeric service error code without printing the response body or personal data.
-
-2. Export personal records to a new JSON file (default 20 pages per source, maximum 100):
-
-   ```sh
-   swift run xyz-export export --output ./xiaoyuzhou-export.json --max-pages 20
-   ```
-
-## Login verification
-
-The QR state machine is exercised with an injected offline transport only. The executable does not accept `login --qr` or contact QR authentication endpoints.
-
-`xyz-axi history summary --input <file>` summarizes only rows in an explicit local
-export. It reports distinct episode and podcast IDs, missing IDs, repeated ID
-occurrences after the first, and history coverage. Counts are not account totals;
-no listening duration or date is inferred. Partial or unknown coverage exits 1.
+Existing 1.0.0 JSON snapshots produced by earlier `xyz-export` versions remain readable. This release no longer builds or supplies the `xyz-export` executable: its `login` and `export` commands are unavailable in new builds, and `xyz-axi` does not generate new history snapshots. Existing files and installed binaries are not changed. The `XiaoyuzhouExporterCore` library and its regression tests remain available. See [compatibility](docs/compatibility.md) for details.

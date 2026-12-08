@@ -8,4 +8,4 @@ This offline stage implements no Xiaoyuzhou API endpoint. Reference implementati
 - Remote episode details, subscription updates, history, recommendations, statistics, queue, transcript, and primary comments have reference-implementation evidence; they are unsupported in `xyz-axi`. Search, podcast details, episode lists, subscription lists, and comment replies remain candidate protocols and are unsupported.
 - Local transcript view, search, and export and local history list accept explicit local files only; no API is involved. Public and account reading remain unsupported. Real login, permission, and platform behavior are not tested here.
 
-The existing exporter implements separate offline-tested account/export mechanisms; its network whitelist and login are unchanged. This does not establish a platform authorization or a live account result.
+The retained exporter library implements separate offline-tested account/export mechanisms; its network allowlist and login logic are unchanged. No standalone exporter command is supplied. This does not establish a platform authorization or a live account result.

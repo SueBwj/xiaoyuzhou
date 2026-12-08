@@ -6,11 +6,11 @@ import Testing
 @Suite(.serialized)
 struct OfflineQRVerificationTests {
 
-    // MARK: - 1. Shipped CLI & Endpoint Boundary Unchanged (XIAO-10 / XIAO-11 Spec)
+    // MARK: - 1. Exporter parser and endpoint boundary (XIAO-10 / XIAO-11 Spec)
 
-    @Test("Released CLI commands and production allowlist exclude QR login and reject web auth or write endpoints")
-    func releasedCLIAndAllowlistRemainUnchanged() throws {
-        // XIAO-10 / XIAO-11 constraint: QR verification stays offline and does not alter shipped commands.
+    @Test("Exporter parser and library allowlist exclude QR login and reject web auth or write endpoints")
+    func exporterParserAndAllowlistRemainUnchanged() throws {
+        // XIAO-10 / XIAO-11 constraint: QR verification stays offline and does not alter the exporter parser.
         #expect(throws: ExporterError.invalidArguments("unknown command: qr")) {
             _ = try CLIParser.parse(arguments: ["xyz-export", "qr"])
         }
