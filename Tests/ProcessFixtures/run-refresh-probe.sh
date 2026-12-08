@@ -2,7 +2,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 clt=/Library/Developer/CommandLineTools
-root=$(mktemp -d "${TASK_TEMP:?set TASK_TEMP to an isolated temporary directory}/qr-regression.XXXXXX")
+root=$(mktemp -d "${TASK_TEMP:?set TASK_TEMP to an isolated temporary directory}/refresh-regression.XXXXXX")
 trap 'rm -rf -- "$root"' EXIT
 mkdir -p "$root"/{home,cache,tmp}
 profile='(version 1) (allow default) (deny network*) (deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.trustd"))'
@@ -17,6 +17,6 @@ bin=$("${protected[@]}" "${spm[@]}" --show-bin-path)
         -Xcc "-fmodule-map-file=$PWD/PrivateTerminal.build/module.modulemap" \
         -Xcc "-I$repo/Sources/PrivateTerminal/include" \
         "$repo/Tests/ProcessFixtures/RefreshProbe.swift" XiaoyuzhouExporterCore.build/*.swift.o PrivateTerminal.build/*.c.o \
-        -o "$root/qr-probe"
+        -o "$root/refresh-probe"
 )
-"${protected[@]}" /usr/bin/python3 -I -B "$repo/Tests/ProcessFixtures/check-refresh.py" "$root/qr-probe" "$root/tmp"
+"${protected[@]}" /usr/bin/python3 -I -B "$repo/Tests/ProcessFixtures/check-refresh.py" "$root/refresh-probe" "$root/tmp"
