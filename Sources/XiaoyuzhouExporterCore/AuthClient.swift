@@ -5,9 +5,19 @@ import Foundation
 /// - Export operations reuse Keychain credentials, perform at most one token refresh per
 ///   explicitly expired request, atomically save refreshed credentials before retrying once,
 ///   and stop immediately on 403, captcha/challenge, refresh failure, or unreadable credentials.
+@_spi(OfflineSessionTesting)
+public protocol RefreshClaimStore: Sendable {
+    // A successful claim must be durable before it is returned; an uncertain claim stays unavailable.
+    func claim(_ credentials: StoredCredentials, generation: UInt64) throws -> String?
+    // The replacement must be atomic with checking the claim and the original generation.
+    func commit(_ credentials: StoredCredentials, replacing original: StoredCredentials, generation: UInt64, claim: String) throws
+}
+
 public final class XiaoyuzhouClient: Sendable {
     private let transport: HTTPTransport
     private let credentialStore: CredentialStore
+    private let refreshClaimStore: (any RefreshClaimStore)?
+    private let refreshGeneration: UInt64?
     private let deviceIdGenerator: @Sendable () -> String
     private let clock: @Sendable () -> Date
 
@@ -19,6 +29,26 @@ public final class XiaoyuzhouClient: Sendable {
     ) {
         self.transport = transport
         self.credentialStore = credentialStore
+        self.refreshClaimStore = nil
+        self.refreshGeneration = nil
+        self.deviceIdGenerator = deviceIdGenerator
+        self.clock = clock
+    }
+
+    // The generation must come from the same atomic snapshot as the credentials used for the read.
+    @_spi(OfflineSessionTesting)
+    public init(
+        transport: HTTPTransport,
+        credentialStore: CredentialStore,
+        refreshClaimStore: any RefreshClaimStore,
+        refreshGeneration: UInt64,
+        deviceIdGenerator: @escaping @Sendable () -> String = { UUID().uuidString },
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.transport = transport
+        self.credentialStore = credentialStore
+        self.refreshClaimStore = refreshClaimStore
+        self.refreshGeneration = refreshGeneration
         self.deviceIdGenerator = deviceIdGenerator
         self.clock = clock
     }
@@ -146,6 +176,15 @@ public final class XiaoyuzhouClient: Sendable {
         current: StoredCredentials,
         triggeringOperation: AllowedOperation
     ) async throws -> StoredCredentials {
+        let claim: String?
+        if let refreshClaimStore, let refreshGeneration {
+            guard let acquired = try refreshClaimStore.claim(current, generation: refreshGeneration) else {
+                throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+            }
+            claim = acquired
+        } else {
+            claim = nil
+        }
         var headers = appHeaders(credentials: current, contentType: "application/x-www-form-urlencoded; charset=utf-8")
         headers["x-jike-refresh-token"] = current.refreshToken
 
@@ -203,8 +242,11 @@ public final class XiaoyuzhouClient: Sendable {
             deviceId: current.deviceId,
             savedAt: isoTimestamp(clock())
         )
-        // Atomically replace full credentials before retrying the read request.
-        try credentialStore.save(updated)
+        if let refreshClaimStore, let refreshGeneration, let claim {
+            try refreshClaimStore.commit(updated, replacing: current, generation: refreshGeneration, claim: claim)
+        } else {
+            try credentialStore.save(updated)
+        }
         return updated
     }
 
