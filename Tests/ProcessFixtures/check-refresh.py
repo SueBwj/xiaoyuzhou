@@ -9,8 +9,16 @@ import tempfile
 binary = sys.argv[1]
 
 
+def assert_private(*texts):
+    for text in texts:
+        assert "synthetic-access" not in text and "synthetic-refresh" not in text
+        assert "synthetic-new-access" not in text and "synthetic-new-refresh" not in text
+
+
 def run(mode, root):
-    return subprocess.run([binary, mode, str(root)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([binary, mode, str(root)], capture_output=True, text=True, timeout=30)
+    assert_private(result.stdout, result.stderr)
+    return result
 
 
 def state(root):
@@ -37,11 +45,13 @@ with tempfile.TemporaryDirectory(prefix="refresh-claim-", dir=os.environ["TASK_T
     fresh(root)
     first = subprocess.Popen([binary, "crash", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     first_out, first_err = first.communicate(timeout=30)
+    assert_private(first_out, first_err)
     assert first.returncode == 23, (first.returncode, first_out, first_err)
     before = state(root)
     assert before["generation"] == 7 and before.get("claim") and calls(root) == ["refresh"]
     second = subprocess.Popen([binary, "crash", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     second_out, second_err = second.communicate(timeout=30)
+    assert_private(second_out, second_err)
     assert second.pid != first.pid
     assert second.returncode == 0 and second_out.strip() == "refused", (second.returncode, second_out, second_err)
     assert state(root) == before and calls(root) == ["refresh"]
@@ -63,6 +73,7 @@ with tempfile.TemporaryDirectory(prefix="refresh-logout-", dir=os.environ["TASK_
         worker.stdin.write("x")
         worker.stdin.flush()
         output, error = worker.communicate(timeout=30)
+        assert_private(output, error)
         assert worker.returncode == 0 and output.strip() == "failed", (worker.returncode, output, error)
         after = state(root)
         assert after["generation"] == 8 and after.get("credentials") is None and not after.get("claim")
@@ -127,6 +138,7 @@ with tempfile.TemporaryDirectory(prefix="refresh-concurrent-", dir=os.environ["T
         worker.stdin.write("x")
         worker.stdin.flush()
         output, error = worker.communicate(timeout=30)
+        assert_private(output, error)
         assert worker.returncode == 0 and output.strip() == "saved", (worker.returncode, output, error)
         assert state(root)["generation"] == 8 and calls(root) == ["refresh"]
         assert reads(root) == ["read", "read", "read"]
@@ -153,6 +165,7 @@ with tempfile.TemporaryDirectory(prefix="refresh-aba-", dir=os.environ["TASK_TEM
         worker.stdin.write("x")
         worker.stdin.flush()
         output, error = worker.communicate(timeout=30)
+        assert_private(output, error)
         assert worker.returncode == 0 and output.strip() == "refused", (worker.returncode, output, error)
         assert state(root) == before and calls(root) == [] and reads(root) == ["read"]
         print("generation ABA: identical replacement session refuses stale snapshot, refresh_calls=0")
