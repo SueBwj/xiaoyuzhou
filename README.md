@@ -19,7 +19,7 @@ swift test
 
 ## Offline AXI interface
 
-`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript files and does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
+`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript or export files and does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
 
 Build and install the executable locally:
 
@@ -33,7 +33,11 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login or network data-reading commands are available in this interface.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure or incomplete history coverage, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login or network data-reading commands are available in this interface.
+
+### Local history
+
+`xyz-axi history list --input export.json` reads an existing 1.0.0 export without changing it. It retains file order and duplicates, and shows matching saved progress without treating unknown values as zero. The result identifies the local snapshot, file row count, display truncation, and history-source coverage; the file count is not an account total. Partial or unknown history coverage returns available rows and exits 1. `--limit` defaults to 20 and accepts 1–100; `--fields` selects comma-separated `eid`, `title`, `podcast_title`, `progress_seconds`, and `progress_status`. Input must be a regular file, with no symbolic links in its path, at most 10 MiB. No network lookup or account access occurs.
 
 ### Local transcripts
 
