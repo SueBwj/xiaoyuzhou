@@ -26,8 +26,8 @@ struct HistoryTests {
     func snapshot(_ coverage: String = "exhausted", _ state: String = "exhausted") -> Data {
         Data("""
         {"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z",
-         "metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":3,"hasMore":\(state == "exhausted" ? "false" : "null"),"hasMoreState":"\(state)","stopReason":"\(coverage)"}}},
-         "records":{"playHistory":[{"eid":"ep-a","title":"First episode","podcastTitle":"A show"},{"eid":"ep-b","title":"Second episode"},{"eid":"ep-a","title":"First episode"}],
+         "metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":4,"hasMore":\(state == "exhausted" ? "false" : "null"),"hasMoreState":"\(state)","stopReason":"\(coverage)"}}},
+         "records":{"playHistory":[{"eid":"ep-a","title":"First episode","podcastTitle":"A show"},{"eid":"ep-b","title":"Second episode"},{"eid":"ep-a","title":"First episode"},{"eid":"ep-c","title":"Third episode"}],
          "episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":0,"fieldStates":{"progressSeconds":"present"}},{"eid":"ep-b","recordStatus":"not_returned"}]}}
         """.utf8)
     }
@@ -67,7 +67,7 @@ struct HistoryTests {
             #expect(result.exitCode == 0)
             let object = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
             #expect(object["history_coverage"] as? String == "complete")
-            #expect(object["local_history_count"] as? Int == 3)
+            #expect(object["local_history_count"] as? Int == 4)
             #expect(object["truncated"] as? Bool == true)
             let rows = try #require(object["rows"] as? [[String: Any]])
             #expect(rows.compactMap { $0["eid"] as? String } == ["ep-a", "ep-b"])
@@ -77,11 +77,11 @@ struct HistoryTests {
             let all = CLI.run(["history", "list", "--input", file.path, "--fields", "eid", "--format", "json"])
             let allObject = try #require(JSONSerialization.jsonObject(with: Data(all.output.utf8)) as? [String: Any])
             let allRows = try #require(allObject["rows"] as? [[String: Any]])
-            #expect(allRows.compactMap { $0["eid"] as? String } == ["ep-a", "ep-b", "ep-a"])
+            #expect(allRows.compactMap { $0["eid"] as? String } == ["ep-a", "ep-b", "ep-a", "ep-c"])
             #expect(allRows.allSatisfy { $0.count == 1 })
             let toon = CLI.run(["history", "list", "--input", file.path, "--fields", "eid"])
             #expect(toon.exitCode == 0)
-            #expect(toon.output.contains("rows[3]{eid}:\n  ep-a\n  ep-b\n  ep-a\n"))
+            #expect(toon.output.contains("rows[4]{eid}:\n  ep-a\n  ep-b\n  ep-a\n  ep-c\n"))
         }
     }
     @Test func trimmedIDAndExactIntegerProgress() throws {
@@ -90,13 +90,26 @@ struct HistoryTests {
         """.utf8)
         try withFile(data) { file in
             let snapshot = try HistorySnapshot.load(path: file.path)
-            #expect(snapshot.progress(forEpisodeID: "  ep-a  ")?.progressSeconds == 9_007_199_254_740_993)
+            guard case .matched(let progress) = snapshot.progress(forEpisodeID: "  ep-a  ") else { Issue.record("Expected matching saved progress"); return }
+            #expect(progress.progressSeconds == 9_007_199_254_740_993)
             for format in ["toon", "json"] {
                 let result = CLI.run(["history", "list", "--input", file.path, "--format", format])
                 #expect(result.exitCode == 0)
                 #expect(result.output.contains("9007199254740993"))
                 #expect(result.output.contains("  ep-a  "))
             }
+        }
+    }
+    @Test func duplicateProgressIsAmbiguous() throws {
+        let input = String(decoding: snapshot(), as: UTF8.self)
+        let duplicate = input.replacingOccurrences(of: "\"episodeProgress\":[", with: "\"episodeProgress\":[{\"eid\":\"ep-a\",\"recordStatus\":\"not_returned\"},")
+        try withFile(Data(duplicate.utf8)) { file in
+            let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"])
+            let object = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            let rows = try #require(object["rows"] as? [[String: Any]])
+            #expect(rows[0]["progress_status"] as? String == "ambiguous")
+            #expect(rows[0]["progress_seconds"] is NSNull)
+            #expect(rows[1]["progress_status"] as? String == "not_returned")
         }
     }
     @Test func limitsApplyToValidHistory() throws {
@@ -114,13 +127,13 @@ struct HistoryTests {
     }
     @Test func missingAndContradictoryCoverageRemainUnknown() throws {
         let input = String(decoding: snapshot(), as: UTF8.self)
-        for text in [input.replacingOccurrences(of: "\"rowCount\":3,", with: ""), input.replacingOccurrences(of: "\"hasMore\":false", with: "\"hasMore\":true"), input.replacingOccurrences(of: "\"stopReason\":\"exhausted\"", with: "\"stopReason\":\"exhausted\",\"error\":{}") ] {
+        for text in [input.replacingOccurrences(of: "\"rowCount\":4,", with: ""), input.replacingOccurrences(of: "\"hasMore\":false", with: "\"hasMore\":true"), input.replacingOccurrences(of: "\"stopReason\":\"exhausted\"", with: "\"stopReason\":\"exhausted\",\"error\":{}") ] {
             try withFile(Data(text.utf8)) { file in
                 let result = CLI.run(["history", "list", "--input", file.path, "--format", "json"])
                 let output = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
                 #expect(result.exitCode == 1)
                 #expect(output["history_coverage"] as? String == "unknown")
-                #expect((output["rows"] as? [Any])?.count == 3)
+                #expect((output["rows"] as? [Any])?.count == 4)
             }
         }
     }

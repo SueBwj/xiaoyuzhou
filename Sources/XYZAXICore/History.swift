@@ -31,6 +31,7 @@ public struct HistorySnapshot: Decodable, Sendable {
     public let exportedAt: String
     public let history: [HistoryRow]
     public let progress: [Progress]
+    private let progressIndex: [String: [Progress]]
     public let source: Source?
 
     private enum CodingKeys: String, CodingKey { case schemaVersion, exportedAt, records, metadata }
@@ -41,6 +42,7 @@ public struct HistorySnapshot: Decodable, Sendable {
         let records = try container.decode(Records.self, forKey: .records)
         history = records.playHistory
         progress = records.episodeProgress
+        progressIndex = Dictionary(grouping: records.episodeProgress, by: \.eid)
         source = (try? container.decode(Metadata.self, forKey: .metadata))?.sources.playHistory
     }
     public var coverage: String {
@@ -50,10 +52,15 @@ public struct HistorySnapshot: Decodable, Sendable {
         if ["cursor_anomaly", "shape_anomaly", "request_failed"].contains(stop), state == "unknown", source.hasMore == nil { return "partial" }
         return "unknown"
     }
-    public func progress(forEpisodeID id: String?) -> Progress? {
-        guard let key = id?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
-        let matches = progress.filter { $0.eid == key }
-        return matches.count == 1 ? matches.first : nil
+    public enum ProgressMatch: Sendable {
+        case missing
+        case ambiguous
+        case matched(Progress)
+    }
+    public func progress(forEpisodeID id: String?) -> ProgressMatch {
+        guard let key = id?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty, let matches = progressIndex[key] else { return .missing }
+        guard matches.count == 1, let progress = matches.first else { return .ambiguous }
+        return .matched(progress)
     }
     public static func load(path: String) throws -> HistorySnapshot {
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
@@ -98,17 +105,22 @@ enum History {
     static func run(_ request: Request) throws -> (Value, Int32) {
         let snapshot = try HistorySnapshot.load(path: request.input)
         let rows: [Value] = snapshot.history.prefix(request.limit).map { row in
-            let progress = snapshot.progress(forEpisodeID: row.eid)
+            let match = snapshot.progress(forEpisodeID: row.eid)
+            let progress: HistorySnapshot.Progress?
             let status: String
-            if let progress {
-                if progress.recordStatus == "returned" {
-                    let field = progress.fieldStates?.progressSeconds ?? "unknown"
-                    if field == "present" { status = progress.progressSeconds.map { $0 >= 0 ? "present" : "unknown" } ?? "unknown" }
+            if case .matched(let found) = match {
+                progress = found
+                if found.recordStatus == "returned" {
+                    let field = found.fieldStates?.progressSeconds ?? "unknown"
+                    if field == "present" { status = found.progressSeconds.map { $0 >= 0 ? "present" : "unknown" } ?? "unknown" }
                     else { status = ["missing", "explicit_null"].contains(field) ? field : "unknown" }
                 } else {
-                    status = ["not_returned", "unverified_request_failed", "rejected_anomaly"].contains(progress.recordStatus) ? progress.recordStatus : "unknown"
+                    status = ["not_returned", "unverified_request_failed", "rejected_anomaly"].contains(found.recordStatus) ? found.recordStatus : "unknown"
                 }
-            } else { status = "unknown" }
+            } else {
+                progress = nil
+                if case .ambiguous = match { status = "ambiguous" } else { status = "unknown" }
+            }
             let values: [String: Value] = ["eid": row.eid.map(Value.string) ?? .null, "title": row.title.map(Value.string) ?? .null, "podcast_title": row.podcastTitle.map(Value.string) ?? .null, "progress_seconds": (status == "present" ? progress?.progressSeconds.map { .integer($0) } : nil) ?? .null, "progress_status": .string(status)]
             return .object(request.fields.map { ($0, values[$0]!) })
         }
