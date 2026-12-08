@@ -19,7 +19,7 @@ swift test
 
 ## Offline AXI interface
 
-`xyz-axi` is a separate offline executable. It does not access an account, Keychain, podcast data, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
+`xyz-axi` is a separate offline executable. It reads only explicitly supplied local transcript files and does not access an account, Keychain, or the network. The existing `xyz-export` commands and behavior remain separate. The package targets macOS 14 or later.
 
 Build and install the executable locally:
 
@@ -33,7 +33,21 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an output failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login, data-reading, or transcript commands are available in this interface yet.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No login or network data-reading commands are available in this interface.
+
+### Local transcripts
+
+Provide a local UTF-8 JSON array of objects with nonnegative integer `startMs` (milliseconds) and `text` fields. Input must be a regular file, not a symbolic link, and is limited to 10 MiB. Segments are sorted, equal timestamps are merged in input order, and empty or control-only text is removed. No URL is fetched. For example:
+
+```sh
+xyz-axi transcript view --input transcript.json
+xyz-axi transcript view --input transcript.json --from 600 --to 900 --full
+xyz-axi transcript search 'keyword' --input transcript.json --context 1 --limit 20
+xyz-axi transcript export --input transcript.json --output transcript.md
+xyz-axi transcript export --input transcript.json --output transcript-copy.json --file-format json --format json
+```
+
+Time bounds are seconds and the interval is `[from,to)`. View defaults to the first 1,000 characters and reports truncation; `--full` removes that limit. Search is case-sensitive literal text; context counts adjacent segments within the requested interval and limit counts matching segments. Export writes a private new file atomically and refuses any existing destination. Markdown uses millisecond timestamps; JSON uses the same `startMs` and `text` input schema. `--file-format` controls the file independently of stdout's `--format`.
 
 For an agent that supports on-demand skills, copy `skills/xiaoyuzhou` into its skill directory. No session hook is installed. See [compatibility](docs/compatibility.md), [API research](docs/api-research.md), and the [capability ledger](docs/endpoints.yaml) for scope and evidence.
 
