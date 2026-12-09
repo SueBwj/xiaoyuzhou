@@ -156,7 +156,7 @@ struct InboxRecommendationsTests {
         }
     }
 
-    @Test("inbox list fetches paginated updates, selects minimal/optional fields, detects empty and cursor loops, and leaks no secrets")
+    @Test("inbox list fetches paginated updates, selects minimal/optional fields, flags truncation, handles null/empty pid and cursors, and leaks no secrets")
     func inboxListPaginationAndFields() async throws {
         try await withDependencies { deps, _, _ in
             IRMockURLProtocol.reset { req in
@@ -172,6 +172,7 @@ struct InboxRecommendationsTests {
                         "data": [
                             [
                                 "eid": "ep-2",
+                                "pid": NSNull(),
                                 "title": "Second Update",
                                 "duration": 0,
                                 "pubDate": "2026-12-08T08:00:00Z",
@@ -179,7 +180,7 @@ struct InboxRecommendationsTests {
                                 "podcast": ["pid": "pod-2", "title": "Show Two"],
                             ],
                         ],
-                        "loadMoreKey": NSNull(),
+                        "loadMoreKey": "",
                     ]))
                 }
                 #expect(body["limit"] as? Int == 15)
@@ -187,9 +188,11 @@ struct InboxRecommendationsTests {
                     "data": [
                         [
                             "eid": "ep-1",
+                            "pid": "",
                             "title": "First Update",
                             "duration": 1845,
                             "pubDate": "2026-12-08T10:00:00Z",
+                            "description": String(repeating: "d", count: 1200),
                             "podcast": ["pid": "pod-1", "title": "Show One"],
                         ],
                     ],
@@ -202,17 +205,20 @@ struct InboxRecommendationsTests {
             #expect(page1TOON.output.contains("source: inbox"))
             #expect(page1TOON.output.contains("empty: false"))
             #expect(page1TOON.output.contains("has_more: true"))
+            #expect(page1TOON.output.contains("description_truncated: false"))
             #expect(page1TOON.output.contains("rows[1]{eid,title,podcast_title,pub_date}:"))
             #expect(page1TOON.output.contains("ep-1,First Update,Show One,\"2026-12-08T10:00:00Z\""))
             for secret in ["INBOX_SECRET_ACCESS_1", "INBOX_SECRET_REFRESH_1", "INBOX-DEVICE-ID-1"] {
                 #expect(!page1TOON.output.contains(secret))
             }
 
-            let page1JSONRes = await CLI.runAsync(["inbox", "list", "--limit", "15", "--format", "json"], dependencies: deps)
+            let page1JSONRes = await CLI.runAsync(["inbox", "list", "--limit", "15", "--fields", "eid,pid", "--format", "json"], dependencies: deps)
             #expect(page1JSONRes.exitCode == 0)
             let page1JSON = try parseJSON(page1JSONRes.output)
             #expect(page1JSON["returned"] as? Int == 1)
             #expect(page1JSON["has_more"] as? Bool == true)
+            #expect(page1JSON["description_truncated"] as? Bool == false)
+            #expect(((page1JSON["rows"] as? [[String: Any]])?.first?["pid"] as? String) == "pod-1")
             let cursor = try #require(page1JSON["next_cursor"] as? String)
             #expect(cursor.hasPrefix("cur1:"))
 
@@ -226,6 +232,9 @@ struct InboxRecommendationsTests {
             #expect(page2JSON["has_more"] as? Bool == false)
             #expect(page2JSON["next_cursor"] is NSNull)
             #expect(page2JSON["stop_reason"] as? String == "complete")
+            #expect(page2JSON["description_truncated"] as? Bool == true)
+            let help2 = (page2JSON["help"] as? [String]) ?? []
+            #expect(help2.contains { $0.contains("1,000 characters") })
             let rows2 = try #require(page2JSON["rows"] as? [[String: Any]])
             #expect(rows2.count == 1)
             #expect(rows2[0]["eid"] as? String == "ep-2")
@@ -261,10 +270,10 @@ struct InboxRecommendationsTests {
         }
     }
 
-    @Test("recommendations list wires hot/trending/new charts, editor picks, and discovery feed with cursor loop & budget guardrails")
+    @Test("recommendations list wires hot/trending/new charts, editor picks, and discovery feed array/object shapes with chart-only rank and guardrails")
     func recommendationsAllKindsAndGuardrails() async throws {
         try await withDependencies { deps, _, _ in
-            // 1. Hot, trending, new charts
+            // 1. Hot, trending, new charts emit 1...N rank
             for (kind, category) in [
                 ("hot", "HOT_EPISODES_IN_24_HOURS"),
                 ("trending", "SKYROCKET_EPISODES"),
@@ -302,41 +311,45 @@ struct InboxRecommendationsTests {
                 #expect(rows.compactMap { $0["rank"] as? Int } == [1, 2])
             }
 
-            // 2. Editor picks pagination with string loadMoreKey
+            // 2. Editor picks pagination with string loadMoreKey, null rank, empty-string end, and description truncation
             IRMockURLProtocol.reset { req in
                 #expect(req.url.path == "/v1/editor-pick/list-history")
                 let body = req.bodyJSON ?? [:]
                 if let key = body["loadMoreKey"] as? String {
                     #expect(key == "2026-12-07T00:00:00Z")
                     return .response(status: 200, headers: [:], body: jsonData([
-                        "data": [["picks": [["episode": ["eid": "ed-2", "title": "Editor 2"]]]]],
+                        "data": [["picks": [["episode": ["eid": "ed-2", "title": "Editor 2", "description": String(repeating: "x", count: 1050)]]]]],
+                        "loadMoreKey": "   ",
                     ]))
                 }
                 return .response(status: 200, headers: [:], body: jsonData([
-                    "data": [["picks": [["episode": ["eid": "ed-1", "title": "Editor 1"]]]]],
+                    "data": [["picks": [["episode": ["eid": "ed-1", "title": "Editor 1", "pid": "", "podcast": ["pid": "pod-ed-1", "title": "Ed Show"]]]]]],
                     "loadMoreKey": "2026-12-07T00:00:00Z",
                 ]))
             }
-            let ed1 = await CLI.runAsync(["recommendations", "list", "--kind", "editor", "--format", "json"], dependencies: deps)
+            let ed1 = await CLI.runAsync(["recommendations", "list", "--kind", "editor", "--fields", "rank,eid,pid", "--format", "json"], dependencies: deps)
             #expect(ed1.exitCode == 0)
             let ed1JSON = try parseJSON(ed1.output)
             #expect(ed1JSON["stop_reason"] as? String == "budget")
             #expect(ed1JSON["has_more"] as? Bool == true)
+            let ed1Row = try #require((ed1JSON["rows"] as? [[String: Any]])?.first)
+            #expect(ed1Row["rank"] is NSNull)
+            #expect(ed1Row["pid"] as? String == "pod-ed-1")
             let edCursor = try #require(ed1JSON["next_cursor"] as? String)
 
-            let ed2 = await CLI.runAsync(["recommendations", "list", "--kind", "editor", "--cursor", edCursor, "--format", "json"], dependencies: deps)
+            let ed2 = await CLI.runAsync(["recommendations", "list", "--kind", "editor", "--cursor", edCursor, "--fields", "rank,eid,description", "--format", "json"], dependencies: deps)
             #expect(ed2.exitCode == 0)
             let ed2JSON = try parseJSON(ed2.output)
             #expect(ed2JSON["stop_reason"] as? String == "complete")
-            #expect((ed2JSON["rows"] as? [[String: Any]])?.first?["eid"] as? String == "ed-2")
+            #expect(ed2JSON["has_more"] as? Bool == false)
+            #expect(ed2JSON["description_truncated"] as? Bool == true)
+            let ed2Row = try #require((ed2JSON["rows"] as? [[String: Any]])?.first)
+            #expect(ed2Row["rank"] is NSNull)
+            #expect(ed2Row["eid"] as? String == "ed-2")
+            #expect((ed2Row["description"] as? String)?.count == 1000)
 
-            // 3. For-you multi-page with empty banner page, module filtering, and cursor loop
-            final class PageCounter: @unchecked Sendable {
-                private let lock = NSLock()
-                private var count = 0
-                func next() -> Int { lock.withLock { count += 1; return count } }
-            }
-            let fyCalls = PageCounter()
+            // 3. For-you multi-page supporting BOTH live array-shaped target[].episode / data[].episode and object shapes
+            let fyCalls = CounterBox()
             IRMockURLProtocol.reset { req in
                 #expect(req.url.path == "/v1/discovery-feed/list")
                 #expect(req.bodyJSON?["returnAll"] as? Bool == false)
@@ -350,8 +363,11 @@ struct InboxRecommendationsTests {
                     return .response(status: 200, headers: [:], body: jsonData([
                         "data": [
                             ["type": "PRESET_CONTENT", "data": ["contents": [["episode": ["eid": "fy-1", "title": "Preset"]]]]],
-                            ["type": "DISCOVERY_COLLECTION", "data": [["targetType": "PODCAST", "target": ["eid": "skip", "title": "Skip"]], ["targetType": "EPISODE", "target": ["eid": "fy-2", "title": "Coll"]]]],
-                            ["type": "DISCOVERY_PICK", "data": ["episode": ["eid": "fy-3", "title": "Pick"]]],
+                            ["type": "DISCOVERY_COLLECTION", "data": [
+                                ["targetType": "PODCAST", "target": [["podcast": ["pid": "skip"]]]],
+                                ["targetType": "EPISODE", "target": [["episode": ["eid": "fy-2", "title": "Array Coll 1"]], ["episode": ["eid": "fy-3", "title": "Array Coll 2"]]]],
+                            ]],
+                            ["type": "DISCOVERY_PICK", "data": [["episode": ["eid": "fy-4", "title": "Array Pick"]]]],
                         ],
                         "loadMoreKey": ["cursor": "B"],
                     ]))
@@ -362,7 +378,7 @@ struct InboxRecommendationsTests {
                     ]))
                 }
             }
-            let fyRes = await CLI.runAsync(["recommendations", "list", "--kind", "for-you", "--max-pages", "8", "--format", "json"], dependencies: deps)
+            let fyRes = await CLI.runAsync(["recommendations", "list", "--kind", "for-you", "--max-pages", "8", "--fields", "rank,eid,title", "--format", "json"], dependencies: deps)
             #expect(fyRes.exitCode == 0)
             let fyJSON = try parseJSON(fyRes.output)
             #expect(fyJSON["stop_reason"] as? String == "cursor_loop")
@@ -370,7 +386,8 @@ struct InboxRecommendationsTests {
             #expect(fyJSON["has_more"] as? Bool == false)
             #expect(fyJSON["next_cursor"] is NSNull)
             let fyRows = try #require(fyJSON["rows"] as? [[String: Any]])
-            #expect(fyRows.compactMap { $0["eid"] as? String } == ["fy-1", "fy-2", "fy-3"])
+            #expect(fyRows.compactMap { $0["eid"] as? String } == ["fy-1", "fy-2", "fy-3", "fy-4"])
+            #expect(fyRows.allSatisfy { $0["rank"] is NSNull })
 
             // 4. 8-page budget cap stops at 8 even when more pages exist
             let budgetPages = CounterBox()
@@ -392,9 +409,9 @@ struct InboxRecommendationsTests {
         }
     }
 
-    @Test("Validation rejects invalid options, cursors, and sensitive arguments with exit 2 and zero network requests")
+    @Test("Validation rejects invalid options, empty cursors, non-finite payloads, and sensitive arguments safely")
     func validationAndSensitiveArguments() async throws {
-        try await withDependencies { deps, _, _ in
+        try await withDependencies { deps, coordinator, _ in
             IRMockURLProtocol.reset { _ in
                 Issue.record("Validation failures must not make network requests")
                 return .response(status: 500, headers: [:], body: Data())
@@ -406,6 +423,8 @@ struct InboxRecommendationsTests {
                 ["inbox", "list", "--limit", "101"],
                 ["inbox", "list", "--cursor", "not-a-cursor"],
                 ["inbox", "list", "--cursor", "cur1:bnVsbA"],
+                ["inbox", "list", "--cursor", "cur1:IiI"],
+                ["inbox", "list", "--cursor", "cur1:IiAgIg"],
                 ["inbox", "list", "--fields", "eid,unknown"],
                 ["inbox", "list", "--fields", "eid,eid"],
                 ["inbox", "list", "--token", "SECRET_ARG_VALUE"],
@@ -428,11 +447,24 @@ struct InboxRecommendationsTests {
                 #expect(!res.output.contains("SECRET_TOKEN_VALUE"))
                 #expect(!res.output.contains("not-a-cursor"))
             }
+
+            // Non-finite JSON payload throws Swift error cleanly without ObjC exception crash
+            let client = XYZAXIAccountClient(transport: deps.transport, coordinator: coordinator)
+            do {
+                _ = try await client.performAuthenticatedRequest(
+                    operation: .inboxList,
+                    payload: ["limit": .number(.nan)]
+                )
+                Issue.record("Expected invalidArguments error for NaN payload")
+            } catch let err as ExporterError {
+                #expect(err.code == "invalid_arguments")
+            }
+
             #expect(IRMockURLProtocol.recordedRequests().isEmpty)
         }
     }
 
-    @Test("Auth 401 refresh, not_logged_in, 403/1003 challenge, 429 preservation, and category mismatch behave safely")
+    @Test("Auth multi-page single-refresh limit, not_logged_in, 403/1003 challenge, 429 preservation, and shape validation behave safely")
     func authErrorsAndFailures() async throws {
         // 1. Not logged in
         try await withDependencies(seeded: nil) { deps, _, _ in
@@ -449,14 +481,51 @@ struct InboxRecommendationsTests {
             #expect(IRMockURLProtocol.recordedRequests().isEmpty)
         }
 
-        // 2. 401 single refresh on inbox list, then 429 preserves credentials, then 1003 challenge and category mismatch
+        // 2. Multi-page 401 refresh limit: page 1 401 refreshes once, page 2 succeeds, page 3 401 latches AUTH_EXPIRED without a second refresh
         try await withDependencies { deps, coordinator, _ in
-            final class InboxAttempt: @unchecked Sendable {
-                private let lock = NSLock()
-                private var n = 0
-                func next() -> Int { lock.withLock { n += 1; return n } }
+            let refreshCalls = CounterBox()
+            let editorCalls = CounterBox()
+            IRMockURLProtocol.reset { req in
+                if req.url.path == "/app_auth_tokens.refresh" {
+                    let count = refreshCalls.next()
+                    #expect(count == 1)
+                    return .response(
+                        status: 200,
+                        headers: ["x-jike-access-token": "NEW_ACCESS_MP", "x-jike-refresh-token": "NEW_REFRESH_MP"],
+                        body: jsonData(["success": true])
+                    )
+                }
+                let call = editorCalls.next()
+                switch call {
+                case 1:
+                    return .response(status: 401, headers: [:], body: jsonData(["code": 401]))
+                case 2:
+                    #expect(req.headers["x-jike-access-token"] == "NEW_ACCESS_MP")
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [["picks": [["episode": ["eid": "mp-1", "title": "MP 1"]]]]],
+                        "loadMoreKey": "p2",
+                    ]))
+                case 3:
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [["picks": [["episode": ["eid": "mp-2", "title": "MP 2"]]]]],
+                        "loadMoreKey": "p3",
+                    ]))
+                default:
+                    return .response(status: 401, headers: [:], body: jsonData(["code": 401]))
+                }
             }
-            let attempts = InboxAttempt()
+            let multiPage401 = await CLI.runAsync(["recommendations", "list", "--kind", "editor", "--max-pages", "3", "--format", "json"], dependencies: deps)
+            #expect(multiPage401.exitCode == 1)
+            let multiPageJSON = try parseJSON(multiPage401.output)
+            #expect(multiPageJSON["code"] as? String == "AUTH_EXPIRED")
+            #expect(IRMockURLProtocol.recordedRequests().filter { $0.url.path == "/app_auth_tokens.refresh" }.count == 1)
+            let snap = try coordinator.sessionSnapshot()
+            #expect(snap.credentials?.accessToken == "NEW_ACCESS_MP")
+        }
+
+        // 3. Single refresh on inbox list, 429 preserves credentials, 403 forbidden, 1003 challenge, category mismatch, and invalid nested pid
+        try await withDependencies { deps, coordinator, _ in
+            let attempts = CounterBox()
             IRMockURLProtocol.reset { req in
                 if req.url.path == "/app_auth_tokens.refresh" {
                     return .response(
@@ -486,6 +555,13 @@ struct InboxRecommendationsTests {
             #expect(try coordinator.sessionSnapshot().credentials?.accessToken == "NEW_ACCESS_2")
 
             IRMockURLProtocol.reset { _ in
+                .response(status: 403, headers: [:], body: jsonData(["code": 403, "message": "forbidden"]))
+            }
+            let forbidden = await CLI.runAsync(["inbox", "list", "--format", "json"], dependencies: deps)
+            #expect(forbidden.exitCode == 1)
+            #expect(try parseJSON(forbidden.output)["code"] as? String == "FORBIDDEN")
+
+            IRMockURLProtocol.reset { _ in
                 .response(status: 400, headers: [:], body: jsonData(["code": 1003, "message": "slider"]))
             }
             let challenge = await CLI.runAsync(["inbox", "list", "--format", "json"], dependencies: deps)
@@ -500,31 +576,44 @@ struct InboxRecommendationsTests {
             #expect(try parseJSON(mismatch.output)["code"] as? String == "INVALID_RESPONSE_SHAPE")
 
             IRMockURLProtocol.reset { _ in
-                .response(status: 200, headers: [:], body: jsonData(["data": [["eid": "ep-bad", "pid": "p1", "podcast": ["pid": "p2", "title": "Mismatch"]]]]))
+                .response(status: 200, headers: [:], body: jsonData(["data": [["eid": "ep-bad", "pid": "p1", "podcast": ["pid": 123, "title": "BadType"]]]]))
             }
-            let badInbox = await CLI.runAsync(["inbox", "list", "--format", "json"], dependencies: deps)
-            #expect(badInbox.exitCode == 1)
-            #expect(try parseJSON(badInbox.output)["code"] as? String == "INVALID_RESPONSE_SHAPE")
+            let badNestedPid = await CLI.runAsync(["inbox", "list", "--format", "json"], dependencies: deps)
+            #expect(badNestedPid.exitCode == 1)
+            #expect(try parseJSON(badNestedPid.output)["code"] as? String == "INVALID_RESPONSE_SHAPE")
         }
     }
 
     @Test("Contextual help works synchronously and asynchronously for inbox and recommendations")
-    func helpAndSkillParity() throws {
-        for args in [
-            ["inbox", "--help"],
-            ["inbox", "list", "--help"],
-            ["recommendations", "--help"],
-            ["recommendations", "list", "--help"],
-            ["--help"],
-        ] {
-            let toon = CLI.run(args)
-            let json = CLI.run(args + ["--format", "json"])
-            #expect(toon.exitCode == 0)
-            #expect(json.exitCode == 0)
-            let obj = try parseJSON(json.output)
-            #expect(obj["usage"] as? String != nil)
+    func helpAndSkillParity() async throws {
+        try await withDependencies { deps, _, _ in
+            IRMockURLProtocol.reset { _ in
+                Issue.record("Help commands must not hit network")
+                return .response(status: 500, headers: [:], body: Data())
+            }
+            for args in [
+                ["inbox", "--help"],
+                ["inbox", "list", "--help"],
+                ["recommendations", "--help"],
+                ["recommendations", "list", "--help"],
+                ["--help"],
+            ] {
+                let syncToon = CLI.run(args)
+                let syncJson = CLI.run(args + ["--format", "json"])
+                let asyncToon = await CLI.runAsync(args, dependencies: deps)
+                let asyncJson = await CLI.runAsync(args + ["--format", "json"], dependencies: deps)
+                #expect(syncToon.exitCode == 0)
+                #expect(syncJson.exitCode == 0)
+                #expect(asyncToon.exitCode == 0)
+                #expect(asyncJson.exitCode == 0)
+                #expect(syncToon.output == asyncToon.output)
+                let obj = try parseJSON(asyncJson.output)
+                #expect(obj["usage"] as? String != nil)
+            }
+            #expect(CLI.run(["inbox", "list", "extra", "--help"]).exitCode == 2)
+            #expect(CLI.run(["recommendations", "list", "extra", "--help"]).exitCode == 2)
+            #expect(await CLI.runAsync(["inbox", "list", "extra", "--help"], dependencies: deps).exitCode == 2)
+            #expect(await CLI.runAsync(["recommendations", "list", "extra", "--help"], dependencies: deps).exitCode == 2)
         }
-        #expect(CLI.run(["inbox", "list", "extra", "--help"]).exitCode == 2)
-        #expect(CLI.run(["recommendations", "list", "extra", "--help"]).exitCode == 2)
     }
 }

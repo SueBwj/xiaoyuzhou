@@ -23,7 +23,7 @@ enum InboxCommands {
             options = [
                 "--limit N: requested page size, 1 to 100 (default 20)",
                 "--cursor TOKEN: opaque pagination cursor returned as next_cursor",
-                "--fields LIST: comma-separated fields from eid,title,podcast_title,pub_date,duration_seconds,pid,description (default eid,title,podcast_title,pub_date)",
+                "--fields LIST: comma-separated fields from eid,title,podcast_title,pub_date,duration_seconds,pid,description (default eid,title,podcast_title,pub_date; description previews truncate at 1,000 characters)",
                 "--format toon|json: select output format",
             ]
             examples = [
@@ -129,13 +129,13 @@ enum InboxCommands {
             commandHelp: commandHelp,
             format: format
         ) { client in
-            var fields: [String: JSONValue] = ["limit": .integer(request.limit)]
+            var payload: [String: JSONValue] = ["limit": .integer(request.limit)]
             if let cursor = request.cursor {
-                fields["loadMoreKey"] = cursor
+                payload["loadMoreKey"] = cursor
             }
             let (json, refreshed) = try await client.performAuthenticatedRequest(
                 operation: .inboxList,
-                jsonPayload: .object(fields)
+                payload: payload
             )
             let value = try buildOutput(json: json, request: request, refreshed: refreshed)
             return Result(output: Renderer.render(value, format: format), exitCode: 0)
@@ -155,7 +155,7 @@ enum InboxCommands {
 
         let nextCursor: String?
         let stopReason: String
-        if let rawCursor = page.rawCursor, rawCursor != .null {
+        if let rawCursor = CursorCodec.normalizedCursor(page.rawCursor) {
             if let inputCursor = request.cursor, rawCursor == inputCursor {
                 nextCursor = nil
                 stopReason = "cursor_loop"
@@ -168,16 +168,20 @@ enum InboxCommands {
             stopReason = "complete"
         }
 
+        let descriptionTruncated = AXIEpisodeFields.hasTruncatedDescription(fields: request.fields, summaries: summaries)
         let rows = summaries.map { AXIEpisodeFields.renderRow(fields: request.fields, episode: $0) }
-        let helpHint: String
+        var helpHints: [String] = []
         if stopReason == "cursor_loop" {
-            helpHint = "Pagination stopped because the upstream cursor repeated; run `xyz-axi inbox list --help`"
+            helpHints.append("Pagination stopped because the upstream cursor repeated; run `xyz-axi inbox list --help`")
         } else if rows.isEmpty && nextCursor == nil {
-            helpHint = "No subscription updates returned; run `xyz-axi recommendations list --kind hot` or `xyz-axi inbox list --help`"
+            helpHints.append("No subscription updates returned; run `xyz-axi recommendations list --kind hot` or `xyz-axi inbox list --help`")
         } else if nextCursor != nil {
-            helpHint = "Pass --cursor with next_cursor to fetch the next page, or run `xyz-axi inbox list --help`"
+            helpHints.append("Pass --cursor with next_cursor to fetch the next page, or run `xyz-axi inbox list --help`")
         } else {
-            helpHint = "End of available inbox updates; run `xyz-axi inbox list --help`"
+            helpHints.append("End of available inbox updates; run `xyz-axi inbox list --help`")
+        }
+        if descriptionTruncated {
+            helpHints.append("One or more descriptions were truncated at 1,000 characters")
         }
 
         return .object([
@@ -188,9 +192,10 @@ enum InboxCommands {
             ("has_more", .bool(nextCursor != nil)),
             ("next_cursor", nextCursor.map(Value.string) ?? .null),
             ("stop_reason", .string(stopReason)),
+            ("description_truncated", .bool(descriptionTruncated)),
             ("refreshed", .bool(refreshed)),
             ("rows", .array(rows)),
-            ("help", .array([.string(helpHint)])),
+            ("help", .array(helpHints.map(Value.string))),
         ])
     }
 }

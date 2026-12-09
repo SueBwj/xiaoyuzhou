@@ -49,7 +49,7 @@ Running `xyz-axi` (or `xyz-axi --format json`) without a subcommand checks local
 
 `xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields ...]` fetches recommended episodes from the three top-list charts (`GET /v1/top-list/get`), editor picks (`POST /v1/editor-pick/list-history`), and personalized discovery feed (`POST /v1/discovery-feed/list`), preserving cursor-loop detection and the 1–8 `--max-pages` budget guardrail (default `1`).
 
-Both commands default to the four minimal fields `eid`, `title`, `podcast_title`, and `pub_date` (with optional `duration_seconds`, `pid`, `description`, and `rank` on recommendations via `--fields`), emit explicit `empty`, `has_more`, `next_cursor`, `stop_reason`, and contextual `help` hints, and never expose credentials or raw cursors in errors.
+Both commands default to the four minimal fields `eid`, `title`, `podcast_title`, and `pub_date` (with optional `duration_seconds`, `pid`, `description`, and `rank` on recommendations via `--fields`), emit explicit `empty`, `has_more`, `next_cursor`, `stop_reason`, `description_truncated`, and contextual `help` hints, and never expose credentials or raw cursors in errors. On `recommendations list`, `rank` is populated only for chart kinds (`hot`, `trending`, `new`) and is `null` for `editor` and `for-you`. When `--fields` includes `description`, previews truncate at 1,000 characters and set `description_truncated: true` with a contextual help hint.
 
 ### History, stats, and playback queue
 

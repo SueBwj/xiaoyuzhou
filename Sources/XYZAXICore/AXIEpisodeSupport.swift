@@ -33,16 +33,36 @@ extension JSONValue {
 enum CursorCodec {
     private static let prefix = "cur1:"
 
+    static func normalizedCursor(_ rawCursor: JSONValue?) -> JSONValue? {
+        guard let rawCursor else { return nil }
+        switch rawCursor {
+        case .null:
+            return nil
+        case .string(let s) where s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            return nil
+        default:
+            return rawCursor
+        }
+    }
+
     static func encode(_ rawCursor: JSONValue?) -> String? {
-        guard let rawCursor, rawCursor != .null else {
+        guard let rawCursor = normalizedCursor(rawCursor) else {
             return nil
         }
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: rawCursor.toFoundationObject(),
-            options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
-        ) else {
-            return nil
+        let foundation = rawCursor.toFoundationObject()
+        let data: Data?
+        if JSONSerialization.isValidJSONObject(foundation) {
+            data = try? JSONSerialization.data(
+                withJSONObject: foundation,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+            )
+        } else {
+            data = try? JSONSerialization.data(
+                withJSONObject: foundation,
+                options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
+            )
         }
+        guard let data else { return nil }
         let base64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -67,11 +87,11 @@ enum CursorCodec {
         }
         guard let data = Data(base64Encoded: base64),
               let parsed = try? JSONValue.parse(data: data),
-              parsed != .null
+              let normalized = normalizedCursor(parsed)
         else {
             throw ExporterError.invalidArguments("Invalid --cursor token")
         }
-        return parsed
+        return normalized
     }
 }
 
@@ -83,9 +103,31 @@ struct AXIEpisodeSummary: Equatable, Sendable {
     let pubDate: String?
     let durationSeconds: Int?
     let description: String?
+    let descriptionTruncated: Bool
+
+    init(
+        eid: String?,
+        pid: String?,
+        title: String?,
+        podcastTitle: String?,
+        pubDate: String?,
+        durationSeconds: Int?,
+        description: String?,
+        descriptionTruncated: Bool = false
+    ) {
+        self.eid = eid
+        self.pid = pid
+        self.title = title
+        self.podcastTitle = podcastTitle
+        self.pubDate = pubDate
+        self.durationSeconds = durationSeconds
+        self.description = description
+        self.descriptionTruncated = descriptionTruncated
+    }
 }
 
 enum AXIEpisodeFields {
+    static let maxDescriptionLength = 1000
     static let defaultFields = ["eid", "title", "podcast_title", "pub_date"]
     static let inboxAllowed = ["eid", "title", "podcast_title", "pub_date", "duration_seconds", "pid", "description"]
     static let recommendationsAllowed = inboxAllowed + ["rank"]
@@ -104,7 +146,38 @@ enum AXIEpisodeFields {
         return fields
     }
 
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return value
+    }
+
     static func parseEpisodeObject(_ obj: [String: JSONValue], operation: String) throws -> AXIEpisodeSummary {
+        try extractEpisodeSummary(from: obj, operation: operation, strict: true)
+    }
+
+    static func extractLenientEpisodeSummary(from obj: [String: JSONValue]) -> AXIEpisodeSummary {
+        (try? extractEpisodeSummary(from: obj, operation: "episode", strict: false))
+            ?? AXIEpisodeSummary(
+                eid: nil,
+                pid: nil,
+                title: nil,
+                podcastTitle: nil,
+                pubDate: nil,
+                durationSeconds: nil,
+                description: nil,
+                descriptionTruncated: false
+            )
+    }
+
+    private static func extractEpisodeSummary(
+        from obj: [String: JSONValue],
+        operation: String,
+        strict: Bool
+    ) throws -> AXIEpisodeSummary {
         let eidField = FieldReader.string("eid", in: obj)
         let titleField = FieldReader.string("title", in: obj)
         let pubDateField = FieldReader.string("pubDate", in: obj)
@@ -119,53 +192,58 @@ enum AXIEpisodeFields {
                 podcastObj = nil
             } else if case .object(let dict) = podcastRaw {
                 podcastObj = dict
-            } else {
+            } else if strict {
                 throw ExporterError.invalidResponseShape(operation: operation)
+            } else {
+                podcastObj = nil
             }
         } else {
             podcastObj = nil
         }
 
         let nestedPid = podcastObj.map { FieldReader.string("pid", in: $0) }
-        let pidField: (value: String?, state: FieldState, valid: Bool)
-        if directPid.state != .missing {
-            if let nestedPid,
-               let dPid = directPid.value,
-               let nPid = nestedPid.value,
+        let podcastTitleField: (value: String?, state: FieldState, valid: Bool) =
+            podcastObj.map { FieldReader.string("title", in: $0) } ?? (nil, .missing, true)
+
+        if strict {
+            guard eidField.valid,
+                  directPid.valid,
+                  nestedPid?.valid ?? true,
+                  titleField.valid,
+                  podcastTitleField.valid,
+                  pubDateField.valid,
+                  durationField.valid,
+                  descriptionField.valid
+            else {
+                throw ExporterError.invalidResponseShape(operation: operation)
+            }
+            if let dPid = nonEmpty(directPid.value),
+               let nPid = nonEmpty(nestedPid?.value),
                dPid != nPid
             {
                 throw ExporterError.invalidResponseShape(operation: operation)
             }
-            pidField = directPid
-        } else if let nestedPid {
-            pidField = nestedPid
-        } else {
-            pidField = (nil, .missing, true)
         }
 
-        let podcastTitleField: (value: String?, state: FieldState, valid: Bool) =
-            podcastObj.map { FieldReader.string("title", in: $0) } ?? (nil, .missing, true)
-
-        guard eidField.valid,
-              pidField.valid,
-              titleField.valid,
-              podcastTitleField.valid,
-              pubDateField.valid,
-              durationField.valid,
-              descriptionField.valid
-        else {
-            throw ExporterError.invalidResponseShape(operation: operation)
-        }
+        let resolvedPid = nonEmpty(directPid.value) ?? nonEmpty(nestedPid?.value)
+        let rawDescription = descriptionField.value
+        let truncated = (rawDescription?.count ?? 0) > maxDescriptionLength
+        let previewDescription = rawDescription.map { String($0.prefix(maxDescriptionLength)) }
 
         return AXIEpisodeSummary(
             eid: eidField.value,
-            pid: pidField.value,
+            pid: resolvedPid,
             title: titleField.value,
             podcastTitle: podcastTitleField.value,
             pubDate: pubDateField.value,
             durationSeconds: durationField.value,
-            description: descriptionField.value.map { String($0.prefix(1000)) }
+            description: previewDescription,
+            descriptionTruncated: truncated
         )
+    }
+
+    static func hasTruncatedDescription(fields: [String], summaries: [AXIEpisodeSummary]) -> Bool {
+        fields.contains("description") && summaries.contains(where: \.descriptionTruncated)
     }
 
     static func renderRow(fields: [String], episode: AXIEpisodeSummary, rank: Int? = nil) -> Value {

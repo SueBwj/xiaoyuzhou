@@ -35,6 +35,7 @@ enum Recommendations {
         let pubDate: String?
         let durationSeconds: Int?
         let description: String?
+        let descriptionTruncated: Bool
 
         init(
             eid: String,
@@ -43,7 +44,8 @@ enum Recommendations {
             podcastTitle: String? = nil,
             pubDate: String? = nil,
             durationSeconds: Int? = nil,
-            description: String? = nil
+            description: String? = nil,
+            descriptionTruncated: Bool = false
         ) {
             self.eid = eid
             self.title = title
@@ -52,6 +54,7 @@ enum Recommendations {
             self.pubDate = pubDate
             self.durationSeconds = durationSeconds
             self.description = description
+            self.descriptionTruncated = descriptionTruncated
         }
 
         var summary: AXIEpisodeSummary {
@@ -62,7 +65,8 @@ enum Recommendations {
                 podcastTitle: podcastTitle,
                 pubDate: pubDate,
                 durationSeconds: durationSeconds,
-                description: description
+                description: description,
+                descriptionTruncated: descriptionTruncated
             )
         }
     }
@@ -108,34 +112,37 @@ enum Recommendations {
     }
 
     private static func extractEpisode(from obj: [String: JSONValue]) -> Episode? {
-        guard let eid = obj["eid"]?.stringValue, !eid.isEmpty,
-              let title = obj["title"]?.stringValue
+        let parsed = AXIEpisodeFields.extractLenientEpisodeSummary(from: obj)
+        guard let eid = parsed.eid, !eid.isEmpty,
+              let title = parsed.title
         else {
             return nil
         }
-        let podcastObj = obj["podcast"]?.objectValue
-        let pid = obj["pid"]?.stringValue ?? podcastObj?["pid"]?.stringValue
-        let podcastTitle = podcastObj?["title"]?.stringValue
-        let pubDate = obj["pubDate"]?.stringValue
-        let durationSeconds = obj["duration"]?.intValue.flatMap { $0 >= 0 ? $0 : nil }
-        let description = obj["description"]?.stringValue.map { String($0.prefix(1000)) }
         return Episode(
             eid: eid,
             title: title,
-            pid: pid,
-            podcastTitle: podcastTitle,
-            pubDate: pubDate,
-            durationSeconds: durationSeconds,
-            description: description
+            pid: parsed.pid,
+            podcastTitle: parsed.podcastTitle,
+            pubDate: parsed.pubDate,
+            durationSeconds: parsed.durationSeconds,
+            description: parsed.description,
+            descriptionTruncated: parsed.descriptionTruncated
         )
+    }
+
+    private static func extractWrappedOrDirectEpisode(from element: JSONValue) -> Episode? {
+        guard let obj = element.objectValue else { return nil }
+        if let wrapped = obj["episode"]?.objectValue {
+            return extractEpisode(from: wrapped)
+        }
+        return extractEpisode(from: obj)
     }
 
     private static func parsePage(_ kind: Kind, json: JSONValue) throws -> ParsedPage {
         guard let root = json.objectValue, let data = root["data"] else {
             throw Failure.invalidResponse
         }
-        let rawCursor = root["loadMoreKey"]
-        let loadMoreKey: JSONValue? = (rawCursor == nil || rawCursor == .null) ? nil : rawCursor
+        let loadMoreKey = CursorCodec.normalizedCursor(root["loadMoreKey"])
 
         if let category = kind.category {
             guard let dataObj = data.objectValue,
@@ -172,20 +179,29 @@ enum Recommendations {
                     episodes += contents.compactMap { $0.objectValue?["episode"]?.objectValue.flatMap(extractEpisode) }
                 case "DISCOVERY_COLLECTION":
                     let targets = moduleObj["data"]?.arrayValue ?? []
-                    episodes += targets.compactMap { item in
+                    for item in targets {
                         guard let itemObj = item.objectValue,
                               itemObj["targetType"]?.stringValue == "EPISODE",
-                              let targetObj = itemObj["target"]?.objectValue
+                              let target = itemObj["target"]
                         else {
-                            return nil
+                            continue
                         }
-                        return extractEpisode(from: targetObj)
+                        if let targetObj = target.objectValue {
+                            if let ep = targetObj["episode"]?.objectValue.flatMap(extractEpisode) ?? extractEpisode(from: targetObj) {
+                                episodes.append(ep)
+                            }
+                        } else if let targetArr = target.arrayValue {
+                            episodes += targetArr.compactMap(extractWrappedOrDirectEpisode)
+                        }
                     }
                 case "DISCOVERY_PICK":
-                    if let epObj = moduleObj["data"]?.objectValue?["episode"]?.objectValue,
+                    if let dataObj = moduleObj["data"]?.objectValue,
+                       let epObj = dataObj["episode"]?.objectValue,
                        let ep = extractEpisode(from: epObj)
                     {
                         episodes.append(ep)
+                    } else if let dataArr = moduleObj["data"]?.arrayValue {
+                        episodes += dataArr.compactMap(extractWrappedOrDirectEpisode)
                     }
                 default:
                     break
@@ -239,7 +255,7 @@ enum Recommendations {
 
         for index in 0..<pageBudget {
             let queryItems: [URLQueryItem]
-            let payload: JSONValue?
+            let payload: [String: JSONValue]?
             switch kind {
             case .hot, .trending, .new:
                 queryItems = [URLQueryItem(name: "category", value: kind.category!)]
@@ -247,23 +263,23 @@ enum Recommendations {
             case .editor:
                 queryItems = []
                 if let currentCursor {
-                    payload = .object(["loadMoreKey": currentCursor])
+                    payload = ["loadMoreKey": currentCursor]
                 } else {
-                    payload = .object([:])
+                    payload = [:]
                 }
             case .forYou:
                 queryItems = []
                 if let currentCursor {
-                    payload = .object(["returnAll": .bool(false), "loadMoreKey": currentCursor])
+                    payload = ["returnAll": .bool(false), "loadMoreKey": currentCursor]
                 } else {
-                    payload = .object(["returnAll": .bool(false)])
+                    payload = ["returnAll": .bool(false)]
                 }
             }
 
             let (json, refreshed) = try await client.performAuthenticatedRequest(
                 operation: kind.operation,
                 queryItems: queryItems,
-                jsonPayload: payload
+                payload: payload
             )
             anyRefreshed = anyRefreshed || refreshed
 
@@ -334,7 +350,7 @@ enum RecommendationsCommands {
                 "--kind hot|trending|new|editor|for-you: required recommendation source",
                 "--cursor TOKEN: opaque pagination cursor returned as next_cursor (editor and for-you only)",
                 "--max-pages N: page budget from 1 to 8 (default 1; charts are always 1 page)",
-                "--fields LIST: comma-separated fields from eid,title,podcast_title,pub_date,duration_seconds,pid,description,rank (default eid,title,podcast_title,pub_date)",
+                "--fields LIST: comma-separated fields from eid,title,podcast_title,pub_date,duration_seconds,pid,description,rank (default eid,title,podcast_title,pub_date; rank applies to hot/trending/new charts only and is null for editor/for-you; description previews truncate at 1,000 characters)",
                 "--format toon|json: select output format",
             ]
             examples = [
@@ -465,19 +481,25 @@ enum RecommendationsCommands {
     static func buildOutput(live: Recommendations.LiveResult, request: ListRequest) -> Value {
         let result = live.result
         let nextCursor: String? = result.stop == .budget ? CursorCodec.encode(result.nextCursor) : nil
-        let rows = result.episodes.enumerated().map { idx, ep in
-            AXIEpisodeFields.renderRow(fields: request.fields, episode: ep.summary, rank: idx + 1)
+        let summaries = result.episodes.map(\.summary)
+        let descriptionTruncated = AXIEpisodeFields.hasTruncatedDescription(fields: request.fields, summaries: summaries)
+        let rows = summaries.enumerated().map { idx, summary in
+            let rank = request.kind.supportsPagination ? nil : (idx + 1)
+            return AXIEpisodeFields.renderRow(fields: request.fields, episode: summary, rank: rank)
         }
 
-        let helpHint: String
+        var helpHints: [String] = []
         if result.stop == .cursorLoop {
-            helpHint = "Pagination stopped because the upstream cursor repeated; run `xyz-axi recommendations list --help`"
+            helpHints.append("Pagination stopped because the upstream cursor repeated; run `xyz-axi recommendations list --help`")
         } else if rows.isEmpty && nextCursor == nil {
-            helpHint = "No recommendations returned for kind \(request.kind.rawValue); try another --kind or run `xyz-axi recommendations list --help`"
+            helpHints.append("No recommendations returned for kind \(request.kind.rawValue); try another --kind or run `xyz-axi recommendations list --help`")
         } else if nextCursor != nil {
-            helpHint = "Pass --cursor with next_cursor to fetch the next page, or --max-pages up to 8"
+            helpHints.append("Pass --cursor with next_cursor to fetch the next page, or --max-pages up to 8")
         } else {
-            helpHint = "End of recommendations for kind \(request.kind.rawValue); run `xyz-axi recommendations list --help`"
+            helpHints.append("End of recommendations for kind \(request.kind.rawValue); run `xyz-axi recommendations list --help`")
+        }
+        if descriptionTruncated {
+            helpHints.append("One or more descriptions were truncated at 1,000 characters")
         }
 
         return .object([
@@ -489,9 +511,10 @@ enum RecommendationsCommands {
             ("empty", .bool(rows.isEmpty)),
             ("has_more", .bool(nextCursor != nil)),
             ("next_cursor", nextCursor.map(Value.string) ?? .null),
+            ("description_truncated", .bool(descriptionTruncated)),
             ("refreshed", .bool(live.refreshed)),
             ("rows", .array(rows)),
-            ("help", .array([.string(helpHint)])),
+            ("help", .array(helpHints.map(Value.string))),
         ])
     }
 }
