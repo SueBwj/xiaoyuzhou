@@ -19,6 +19,7 @@ public actor XYZAXIAccountClient {
 
     private var terminalAuthError: ExporterError?
     private var cachedSession: KeychainSessionCoordinator.Snapshot?
+    private var inFlightRefresh: (generation: UInt64, task: Task<StoredCredentials, Error>)?
 
     public init(
         transport: XYZAXITransport = XYZAXIURLSessionTransport(),
@@ -52,7 +53,8 @@ public actor XYZAXIAccountClient {
 
     public func performAuthenticatedRequest(
         operation: XYZAXIOperation,
-        payload: [String: Any]? = nil
+        queryItems: [URLQueryItem] = [],
+        payload: [String: JSONValue]? = nil
     ) async throws -> (json: JSONValue, refreshed: Bool) {
         if let terminalAuthError {
             throw terminalAuthError
@@ -64,39 +66,29 @@ public actor XYZAXIAccountClient {
             )
         }
 
-        let session: KeychainSessionCoordinator.Snapshot
-        if let cached = cachedSession, cached.credentials != nil {
-            session = cached
-        } else {
-            do {
-                session = try coordinator.sessionSnapshot()
-            } catch let err as ExporterError {
-                return try failWithTerminal(err)
-            } catch {
-                return try failWithTerminal(.credentialUnreadable(reason: "snapshot_failed", status: nil))
-            }
-        }
-
-        guard let currentCredentials = session.credentials else {
-            return try failWithTerminal(.notLoggedIn)
-        }
+        let session = try resolveActiveSession()
+        let currentCredentials = session.credentials!
         cachedSession = session
 
         let bodyData: Data?
         if let payload {
-            bodyData = try JSONSerialization.data(withJSONObject: payload, options: [])
+            bodyData = try JSONSerialization.data(withJSONObject: Self.jsonObject(from: .object(payload)), options: [])
         } else {
             bodyData = nil
         }
 
         let firstResponse = try await transport.send(
             operation: operation,
+            queryItems: queryItems,
             headers: Self.appHeaders(
                 credentials: currentCredentials,
                 clock: clock
             ),
             body: bodyData
         )
+        if let terminalAuthError {
+            throw terminalAuthError
+        }
 
         if let blocked = Self.detectForbiddenOrChallenge(firstResponse, operation: operation) {
             return try failWithTerminal(blocked)
@@ -110,12 +102,16 @@ public actor XYZAXIAccountClient {
             )
             let retryResponse = try await transport.send(
                 operation: operation,
+                queryItems: queryItems,
                 headers: Self.appHeaders(
                     credentials: refreshedCredentials,
                     clock: clock
                 ),
                 body: bodyData
             )
+            if let terminalAuthError {
+                throw terminalAuthError
+            }
             if let blocked = Self.detectForbiddenOrChallenge(retryResponse, operation: operation) {
                 return try failWithTerminal(blocked)
             }
@@ -130,49 +126,115 @@ public actor XYZAXIAccountClient {
         return (parsed, false)
     }
 
+    private func resolveActiveSession() throws -> KeychainSessionCoordinator.Snapshot {
+        if let cached = cachedSession, cached.credentials != nil {
+            return cached
+        }
+        let session: KeychainSessionCoordinator.Snapshot
+        do {
+            session = try coordinator.sessionSnapshot()
+        } catch let err as ExporterError {
+            return try failWithTerminal(err)
+        } catch {
+            return try failWithTerminal(.credentialUnreadable(reason: "snapshot_failed", status: nil))
+        }
+        guard session.credentials != nil else {
+            return try failWithTerminal(.notLoggedIn)
+        }
+        return session
+    }
+
     private func refreshCredentials(
         current: StoredCredentials,
         generation: UInt64,
         triggeringOperation: XYZAXIOperation
     ) async throws -> StoredCredentials {
-        let claim: String
-        do {
-            guard let acquired = try coordinator.claim(current, generation: generation) else {
-                return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
-            }
-            claim = acquired
-        } catch let err as ExporterError {
-            return try failWithTerminal(err)
-        } catch {
-            return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
+        if let terminalAuthError {
+            throw terminalAuthError
+        }
+        if let cached = cachedSession, cached.generation > generation, let fresh = cached.credentials {
+            return fresh
+        }
+        if let inFlight = inFlightRefresh, inFlight.generation == generation {
+            return try await inFlight.task.value
         }
 
-        let headers = Self.refreshHeaders(deviceId: current.deviceId, refreshToken: current.refreshToken, clock: clock)
-        let response: HTTPResponseData
+        let transport = self.transport
+        let coordinator = self.coordinator
+        let clock = self.clock
+        let task = Task<StoredCredentials, Error> {
+            try await Self.executeRefresh(
+                current: current,
+                generation: generation,
+                triggeringOperation: triggeringOperation,
+                transport: transport,
+                coordinator: coordinator,
+                clock: clock
+            )
+        }
+        inFlightRefresh = (generation: generation, task: task)
+        defer {
+            if inFlightRefresh?.generation == generation {
+                inFlightRefresh = nil
+            }
+        }
         do {
-            response = try await transport.send(operation: .refreshToken, headers: headers, body: nil)
+            let updated = try await task.value
+            cachedSession = KeychainSessionCoordinator.Snapshot(generation: generation + 1, credentials: updated)
+            return updated
         } catch let err as ExporterError {
             return try latchAndThrow(err)
         } catch {
             return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
         }
+    }
+
+    private static func executeRefresh(
+        current: StoredCredentials,
+        generation: UInt64,
+        triggeringOperation: XYZAXIOperation,
+        transport: XYZAXITransport,
+        coordinator: KeychainSessionCoordinator,
+        clock: @Sendable () -> Date
+    ) async throws -> StoredCredentials {
+        let claim: String
+        do {
+            guard let acquired = try coordinator.claim(current, generation: generation) else {
+                throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+            }
+            claim = acquired
+        } catch let err as ExporterError {
+            throw err
+        } catch {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+        }
+
+        let headers = Self.refreshHeaders(deviceId: current.deviceId, refreshToken: current.refreshToken, clock: clock)
+        let response: HTTPResponseData
+        do {
+            response = try await transport.send(operation: .refreshToken, queryItems: [], headers: headers, body: nil)
+        } catch let err as ExporterError {
+            throw err
+        } catch {
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+        }
 
         if let blocked = Self.detectForbiddenOrChallenge(response, operation: .refreshToken) {
-            return try latchAndThrow(blocked)
+            throw blocked
         }
         if response.statusCode == 401 {
-            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: 401))
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: 401)
         }
         guard (200...299).contains(response.statusCode) else {
-            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode))
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode)
         }
 
         let obj = (try? JSONValue.parse(data: response.body))?.objectValue
         if let success = obj?["success"]?.boolValue, !success {
-            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode))
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode)
         }
         if let serviceCode = Self.extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
-            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: serviceCode))
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: serviceCode)
         }
 
         let accessCandidates = Self.collectTokenCandidates(
@@ -186,19 +248,17 @@ public actor XYZAXIAccountClient {
             object: obj
         )
         guard let tokens = SessionTokens(access: accessCandidates, refresh: refreshCandidates) else {
-            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
+            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
         }
 
         let updated = tokens.credentials(deviceID: current.deviceId, clock: clock)
         do {
             try coordinator.commit(updated, replacing: current, generation: generation, claim: claim)
         } catch let err as ExporterError {
-            return try latchAndThrow(err)
+            throw err
         } catch {
-            return try latchAndThrow(.credentialSaveFailed(status: -1))
+            throw ExporterError.credentialSaveFailed(status: -1)
         }
-
-        cachedSession = KeychainSessionCoordinator.Snapshot(generation: generation + 1, credentials: updated)
         return updated
     }
 
@@ -385,6 +445,18 @@ public actor XYZAXIAccountClient {
             values.append(dataVal)
         }
         return values
+    }
+
+    private static func jsonObject(from value: JSONValue) -> Any {
+        switch value {
+        case .object(let dict): return dict.mapValues(jsonObject(from:))
+        case .array(let arr): return arr.map(jsonObject(from:))
+        case .string(let s): return s
+        case .integer(let i): return i
+        case .number(let d): return d
+        case .bool(let b): return b
+        case .null: return NSNull()
+        }
     }
 
     static func nonEmpty(_ value: String?) -> String? {

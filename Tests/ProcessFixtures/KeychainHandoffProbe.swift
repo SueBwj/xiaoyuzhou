@@ -164,6 +164,8 @@ private actor ProbeTransport: XYZAXITransport {
             }
             let bytes = try JSONSerialization.data(withJSONObject: ["code": 401])
             return HTTPResponseData(statusCode: 401, headers: [:], body: bytes)
+        default:
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "unexpected_probe_operation")
         }
     }
 }

@@ -1,4 +1,4 @@
-# Capability ledger for xyz-axi (part auth-and-live-smoke).
+# Capability ledger for xyz-axi (part history-stats-queue).
 review_date: 2026-12-09
 live_public: not_run
 live_account_read: not_run
@@ -7,13 +7,18 @@ capabilities:
   offline_home_help_version:
     evidence: project_design
     status: enabled
-    scope: local CLI only
+    scope: local CLI only (content-first home when logged in)
   auth_qr_login_status_logout:
     evidence: reference_implementation
     status: enabled
     scope: web-api QR auth, local non-synchronizable Keychain, cross-process 401 refresh lock, and GET /v1/profile/get probe
+    live_verification: passed_xiao57
+  account_history_stats_queue_read:
+    evidence: reference_implementation
+    status: enabled
+    scope: POST /v1/episode-played/list-history, POST /v1/playback-progress/list (<=20/batch), GET /v1/user-stats/get, POST /v1/playlist/pull, GET /v1/episode/get
     live_verification: not_run
-  episode_subscription_history_recommendation_stats_queue_transcript_comments:
+  inbox_recommendations_episode_comments_transcript_writes:
     evidence: reference_implementation
     status: unsupported
     live_verification: not_run
