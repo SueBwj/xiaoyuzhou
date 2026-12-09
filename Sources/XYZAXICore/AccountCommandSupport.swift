@@ -130,6 +130,15 @@ enum AccountCommandSupport {
         return raw
     }
 
+    static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
     static func sanitizeInlineText(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let scalars = raw.unicodeScalars.map { scalar -> UnicodeScalar in
@@ -441,14 +450,22 @@ enum AccountCommandSupport {
         guard directPid.valid, nestedPid?.valid ?? true else {
             throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
         }
+        let directPidValue = trimmedNonEmpty(directPid.value)
+        let nestedPidValue = trimmedNonEmpty(nestedPid?.value)
+        if directPid.state == .present && directPidValue == nil {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
+        if nestedPid?.state == .present && nestedPidValue == nil {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
         let pid: String?
-        if let d = directPid.value, !d.isEmpty {
-            if let n = nestedPid?.value, !n.isEmpty, d != n {
+        if let d = directPidValue {
+            if let n = nestedPidValue, d != n {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
             }
             pid = d
         } else {
-            pid = nestedPid?.value
+            pid = nestedPidValue
         }
 
         let titleField = FieldReader.string("title", in: episodeObj)

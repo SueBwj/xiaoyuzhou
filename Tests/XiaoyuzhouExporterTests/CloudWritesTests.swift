@@ -339,30 +339,152 @@ struct CloudWritesTests {
             #expect(exhaustedJSON["code"] as? String == "PLAYLIST_CONFLICT")
             #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playlist/patch" }.count == 3)
 
-            // 3. Missing sha in pull -> fails immediately with INVALID_RESPONSE_SHAPE and zero patch calls
+            // 3. Missing, empty, or whitespace-only sha in pull -> fails immediately with INVALID_RESPONSE_SHAPE and zero patch calls
+            for badPullData in [
+                ["list": ["e1"]] as [String: Any],
+                ["list": ["e1"], "sha": ""],
+                ["list": ["e1"], "sha": "   \t "],
+            ] {
+                let pullPayload = jsonData(["data": badPullData])
+                CWMockURLProtocol.reset { req in
+                    #expect(req.url.path == "/v1/playlist/pull")
+                    return .response(status: 200, headers: [:], body: pullPayload)
+                }
+                let noSha = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+                #expect(noSha.exitCode == 1)
+                let noShaJSON = try parseJSONObject(noSha.output)
+                #expect(noShaJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
+                #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playlist/patch" }.isEmpty)
+            }
+
+            // 4. Multi-page pull sha drift retries cleanly on attempt 2; read-back sha drift fails with MUTATION_UNCONFIRMED
+            let driftPull = CounterBox()
+            CWMockURLProtocol.reset { req in
+                switch req.url.path {
+                case "/v1/playlist/pull":
+                    let n = driftPull.next()
+                    if n == 1 {
+                        return .response(status: 200, headers: [:], body: jsonData([
+                            "data": ["list": ["e1"], "sha": "sha-d1"],
+                            "loadMoreKey": "c-d1",
+                        ]))
+                    }
+                    if n == 2 {
+                        return .response(status: 200, headers: [:], body: jsonData([
+                            "data": ["list": ["e9"], "sha": "sha-d2"],
+                        ]))
+                    }
+                    if n == 3 {
+                        return .response(status: 200, headers: [:], body: jsonData([
+                            "data": ["list": ["e1", "e9"], "sha": "sha-d3"],
+                        ]))
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": ["list": ["e2", "e1", "e9"], "sha": "sha-d4"],
+                    ]))
+                case "/v1/playlist/patch":
+                    let body = req.bodyJSON ?? [:]
+                    #expect(body["base"] as? String == "sha-d3")
+                    let reqID = body["id"] as? String ?? ""
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["kind": "ACK", "id": reqID, "sha": "sha-d4"]]))
+                default:
+                    return .response(status: 404, headers: [:], body: Data())
+                }
+            }
+            let driftRetry = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+            #expect(driftRetry.exitCode == 0)
+            let driftRetryJSON = try parseJSONObject(driftRetry.output)
+            #expect(driftRetryJSON["attempts"] as? Int == 2)
+
+            let readbackDriftPull = CounterBox()
+            CWMockURLProtocol.reset { req in
+                switch req.url.path {
+                case "/v1/playlist/pull":
+                    let n = readbackDriftPull.next()
+                    if n == 1 {
+                        return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"], "sha": "sha-rbd1"]]))
+                    }
+                    if n == 2 {
+                        return .response(status: 200, headers: [:], body: jsonData([
+                            "data": ["list": ["e2"], "sha": "sha-rbd2"],
+                            "loadMoreKey": "c-rbd",
+                        ]))
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"], "sha": "sha-rbd3"]]))
+                case "/v1/playlist/patch":
+                    let reqID = req.bodyJSON?["id"] as? String ?? ""
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["kind": "ACK", "id": reqID, "sha": "sha-rbd2"]]))
+                default:
+                    return .response(status: 404, headers: [:], body: Data())
+                }
+            }
+            let readbackDrifted = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+            #expect(readbackDrifted.exitCode == 1)
+            let readbackDriftedJSON = try parseJSONObject(readbackDrifted.output)
+            #expect(readbackDriftedJSON["code"] as? String == "MUTATION_UNCONFIRMED")
+
+            // 5. Queue exceeding maxMutationPullPages (20 pages) -> CURSOR_ANOMALY with zero patch calls
+            let maxPageCounter = CounterBox()
             CWMockURLProtocol.reset { req in
                 #expect(req.url.path == "/v1/playlist/pull")
-                return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"]]]))
+                let p = maxPageCounter.next()
+                return .response(status: 200, headers: [:], body: jsonData([
+                    "data": ["list": ["ep-p\(p)"], "sha": "sha-mp"],
+                    "loadMoreKey": "cursor-\(p)",
+                ]))
             }
-            let noSha = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
-            #expect(noSha.exitCode == 1)
-            let noShaJSON = try parseJSONObject(noSha.output)
-            #expect(noShaJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
+            let tooManyPages = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+            #expect(tooManyPages.exitCode == 1)
+            let tooManyPagesJSON = try parseJSONObject(tooManyPages.output)
+            #expect(tooManyPagesJSON["code"] as? String == "CURSOR_ANOMALY")
             #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playlist/patch" }.isEmpty)
 
-            // 4. Mismatched ACK id -> fails with INVALID_RESPONSE_SHAPE
-            CWMockURLProtocol.reset { req in
-                if req.url.path == "/v1/playlist/pull" {
-                    return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"], "sha": "sha-m1"]]))
+            // 6. Mismatched ACK id or missing/empty/whitespace ACK sha -> INVALID_RESPONSE_SHAPE
+            for ackMode in ["wrong-id", "missing-sha", "empty-sha", "blank-sha"] {
+                CWMockURLProtocol.reset { req in
+                    if req.url.path == "/v1/playlist/pull" {
+                        return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"], "sha": "sha-m1"]]))
+                    }
+                    let reqID = req.bodyJSON?["id"] as? String ?? ""
+                    let dataObj: [String: Any]
+                    switch ackMode {
+                    case "wrong-id":
+                        dataObj = ["kind": "ACK", "id": "WRONG-ID", "sha": "sha-m2"]
+                    case "missing-sha":
+                        dataObj = ["kind": "ACK", "id": reqID]
+                    case "empty-sha":
+                        dataObj = ["kind": "ACK", "id": reqID, "sha": ""]
+                    default:
+                        dataObj = ["kind": "ACK", "id": reqID, "sha": "   "]
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData(["data": dataObj]))
                 }
-                return .response(status: 200, headers: [:], body: jsonData(["data": ["kind": "ACK", "id": "WRONG-ID", "sha": "sha-m2"]]))
+                let badAck = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+                #expect(badAck.exitCode == 1, "Expected exit 1 for ackMode=\(ackMode)")
+                let badAckJSON = try parseJSONObject(badAck.output)
+                #expect(badAckJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
             }
-            let badAck = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
-            #expect(badAck.exitCode == 1)
-            let badAckJSON = try parseJSONObject(badAck.output)
-            #expect(badAckJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
 
-            // 5. Read-back mismatch after ACK -> MUTATION_UNCONFIRMED exit 1
+            // 7. HTTP 403 and challenge 1003 on playlist/patch short-circuit immediately without retry
+            for (status, body, expectedCode) in [
+                (403, ["code": 403] as [String: Any], "FORBIDDEN"),
+                (400, ["code": 1003, "message": "slider required"], "CAPTCHA_OR_CHALLENGE"),
+            ] {
+                let errorPayload = jsonData(body)
+                CWMockURLProtocol.reset { req in
+                    if req.url.path == "/v1/playlist/pull" {
+                        return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["e1"], "sha": "sha-term"]]))
+                    }
+                    return .response(status: status, headers: [:], body: errorPayload)
+                }
+                let blocked = await CLI.runAsync(["queue", "add", "e2", "--format", "json"], dependencies: deps)
+                #expect(blocked.exitCode == 1)
+                let blockedJSON = try parseJSONObject(blocked.output)
+                #expect(blockedJSON["code"] as? String == expectedCode)
+                #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playlist/patch" }.count == 1)
+            }
+
+            // 8. Read-back mismatch after ACK -> MUTATION_UNCONFIRMED exit 1
             let mismatchPull = CounterBox()
             CWMockURLProtocol.reset { req in
                 if req.url.path == "/v1/playlist/pull" {
@@ -458,7 +580,7 @@ struct CloudWritesTests {
             #expect(obj["progress_seconds"] as? Int == 345)
             #expect(obj["duration_seconds"] as? Int == 1200)
 
-            // Zero seconds preserved in TOON and JSON
+            // Zero seconds preserved in both TOON and JSON
             CWMockURLProtocol.reset { req in
                 switch req.url.path {
                 case "/v1/episode/get":
@@ -473,20 +595,32 @@ struct CloudWritesTests {
                     return .response(status: 404, headers: [:], body: Data())
                 }
             }
-            let zeroRes = await CLI.runAsync(["progress", "set", "ep-9", "--seconds", "0"], dependencies: deps)
-            #expect(zeroRes.exitCode == 0)
-            #expect(zeroRes.output.contains("progress_seconds: 0"))
+            let zeroToon = await CLI.runAsync(["progress", "set", "ep-9", "--seconds", "0"], dependencies: deps)
+            #expect(zeroToon.exitCode == 0)
+            #expect(zeroToon.output.contains("progress_seconds: 0"))
 
-            // Missing pid on episode/get fails without posting playback-progress/update
-            CWMockURLProtocol.reset { req in
-                #expect(req.url.path == "/v1/episode/get")
-                return .response(status: 200, headers: [:], body: jsonData(["data": ["eid": "ep-no-pid", "title": "No PID"]]))
+            let zeroJSONRes = await CLI.runAsync(["progress", "set", "ep-9", "--seconds", "0", "--format", "json"], dependencies: deps)
+            #expect(zeroJSONRes.exitCode == 0)
+            let zeroJSON = try parseJSONObject(zeroJSONRes.output)
+            #expect(zeroJSON["progress_seconds"] as? Int == 0)
+
+            // Missing or whitespace-only pid on episode/get fails without posting playback-progress/update
+            for badEpisode in [
+                ["eid": "ep-no-pid", "title": "No PID"] as [String: Any],
+                ["eid": "ep-no-pid", "pid": "   \t ", "title": "Blank PID"],
+                ["eid": "ep-no-pid", "title": "Blank Nested PID", "podcast": ["pid": "   ", "title": "Show"]],
+            ] {
+                let episodePayload = jsonData(["data": badEpisode])
+                CWMockURLProtocol.reset { req in
+                    #expect(req.url.path == "/v1/episode/get")
+                    return .response(status: 200, headers: [:], body: episodePayload)
+                }
+                let missingPid = await CLI.runAsync(["progress", "set", "ep-no-pid", "--seconds", "10", "--format", "json"], dependencies: deps)
+                #expect(missingPid.exitCode == 1)
+                let missingPidJSON = try parseJSONObject(missingPid.output)
+                #expect(missingPidJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
+                #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playback-progress/update" }.isEmpty)
             }
-            let missingPid = await CLI.runAsync(["progress", "set", "ep-no-pid", "--seconds", "10", "--format", "json"], dependencies: deps)
-            #expect(missingPid.exitCode == 1)
-            let missingPidJSON = try parseJSONObject(missingPid.output)
-            #expect(missingPidJSON["code"] as? String == "INVALID_RESPONSE_SHAPE")
-            #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playback-progress/update" }.isEmpty)
 
             // 401 on playback-progress/update triggers single refresh and succeeds
             let progressRefreshCounter = CounterBox()
@@ -513,19 +647,26 @@ struct CloudWritesTests {
             let refreshedProgress = await CLI.runAsync(["progress", "set", "ep-401", "--seconds", "55", "--format", "json"], dependencies: deps)
             #expect(refreshedProgress.exitCode == 0)
 
-            // Challenge 1003 halts immediately without retry
-            CWMockURLProtocol.reset { req in
-                if req.url.path == "/v1/episode/get" {
-                    return .response(status: 200, headers: [:], body: jsonData([
-                        "data": ["eid": "ep-1003", "pid": "pod-1003", "duration": 900],
-                    ]))
+            // HTTP 403 and challenge 1003 halt immediately with single playback-progress/update call
+            for (status, body, expectedCode) in [
+                (403, ["code": 403] as [String: Any], "FORBIDDEN"),
+                (400, ["code": 1003, "message": "slider required"], "CAPTCHA_OR_CHALLENGE"),
+            ] {
+                let errorPayload = jsonData(body)
+                CWMockURLProtocol.reset { req in
+                    if req.url.path == "/v1/episode/get" {
+                        return .response(status: 200, headers: [:], body: jsonData([
+                            "data": ["eid": "ep-term", "pid": "pod-term", "duration": 900],
+                        ]))
+                    }
+                    return .response(status: status, headers: [:], body: errorPayload)
                 }
-                return .response(status: 400, headers: [:], body: jsonData(["code": 1003, "message": "slider required"]))
+                let blocked = await CLI.runAsync(["progress", "set", "ep-term", "--seconds", "10", "--format", "json"], dependencies: deps)
+                #expect(blocked.exitCode == 1)
+                let blockedJSON = try parseJSONObject(blocked.output)
+                #expect(blockedJSON["code"] as? String == expectedCode)
+                #expect(CWMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playback-progress/update" }.count == 1)
             }
-            let challenge = await CLI.runAsync(["progress", "set", "ep-1003", "--seconds", "10", "--format", "json"], dependencies: deps)
-            #expect(challenge.exitCode == 1)
-            let challengeJSON = try parseJSONObject(challenge.output)
-            #expect(challengeJSON["code"] as? String == "CAPTCHA_OR_CHALLENGE")
         }
     }
 

@@ -258,7 +258,10 @@ enum QueueCommands {
             guard shaField.valid else {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
             }
-            if let pageSha = shaField.value {
+            if shaField.state == .present {
+                guard let pageSha = AccountCommandSupport.trimmedNonEmpty(shaField.value) else {
+                    throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
+                }
                 if let existingSha = queueSha {
                     if existingSha != pageSha {
                         shaDrifted = true
@@ -330,7 +333,7 @@ enum QueueCommands {
                 reason: "queue_exceeds_max_pages"
             )
         }
-        guard let sha = pulled.sha, !sha.isEmpty else {
+        guard let sha = AccountCommandSupport.trimmedNonEmpty(pulled.sha) else {
             throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
         }
         return (pulled.episodeIDs, pulled.rawEpisodeIDs, sha, pulled.shaDrifted)
@@ -410,9 +413,9 @@ enum QueueCommands {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPatch.rawValue)
             }
 
-            let ackID = dataObj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let ackSha = dataObj["sha"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard ackID == requestID, let ackSha, !ackSha.isEmpty else {
+            let ackID = AccountCommandSupport.trimmedNonEmpty(dataObj["id"]?.stringValue)
+            let ackSha = AccountCommandSupport.trimmedNonEmpty(dataObj["sha"]?.stringValue)
+            guard ackID == requestID, ackSha != nil else {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPatch.rawValue)
             }
 

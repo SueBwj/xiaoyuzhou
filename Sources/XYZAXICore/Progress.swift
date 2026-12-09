@@ -68,7 +68,7 @@ enum ProgressCommands {
         do {
             let (_, client) = try AccountCommandSupport.makeAccountClient(dependencies: dependencies)
             let meta = try await AccountCommandSupport.fetchSingleEpisode(client: client, eid: request.eid)
-            guard let pid = meta.pid, !pid.isEmpty else {
+            guard let pid = AccountCommandSupport.trimmedNonEmpty(meta.pid) else {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
             }
             let playedAt = isoTimestamp(dependencies.clock())
