@@ -393,8 +393,10 @@ enum AccountHistoryCommands {
         var helpHints: [String] = []
         if rowValues.isEmpty {
             helpHints.append("No listening history found on this account")
-        } else if let next = pageResult.nextCursor, !slicedMidPage {
-            helpHints.append("Pass --cursor \(next) to fetch the next page")
+        } else if slicedMidPage {
+            helpHints.append("Increase --limit up to 100 to view more entries")
+        } else if pageResult.nextCursor != nil {
+            helpHints.append("Pass --cursor <next_cursor> to fetch the next page")
         }
         if !helpHints.isEmpty {
             pairs.append(("help", .array(helpHints.map(Value.string))))

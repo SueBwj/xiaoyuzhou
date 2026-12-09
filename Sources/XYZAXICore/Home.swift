@@ -68,7 +68,7 @@ enum HomeCommand {
         )
 
         enum DomainResult: Sendable {
-            case history(Swift.Result<[Value], Error>)
+            case history(Swift.Result<(rows: [Value], progressComplete: Bool), Error>)
             case stats(Swift.Result<StatsCommands.Snapshot, Error>)
             case queue(Swift.Result<Int, Error>)
         }
@@ -106,7 +106,7 @@ enum HomeCommand {
                             fields: AccountHistoryCommands.defaultFields
                         )
                     }
-                    return .history(.success(rows))
+                    return .history(.success((rows: rows, progressComplete: progress.coverage == "complete")))
                 } catch {
                     return .history(.failure(error))
                 }
@@ -127,7 +127,7 @@ enum HomeCommand {
                 }
             }
 
-            var h: Swift.Result<[Value], Error>?
+            var h: Swift.Result<(rows: [Value], progressComplete: Bool), Error>?
             var s: Swift.Result<StatsCommands.Snapshot, Error>?
             var q: Swift.Result<Int, Error>?
             for await item in group {
@@ -150,20 +150,31 @@ enum HomeCommand {
         }
 
         var errors: [Error] = []
+        var degraded = false
         let recentRows: [Value]?
         switch historyOutcome {
-        case .success(let rows): recentRows = rows
+        case .success(let outcome):
+            recentRows = outcome.rows
+            if !outcome.progressComplete {
+                degraded = true
+            }
         case .failure(let err):
             recentRows = nil
             errors.append(err)
+            degraded = true
         }
 
         let statsSnapshot: StatsCommands.Snapshot?
         switch statsOutcome {
-        case .success(let snap): statsSnapshot = snap
+        case .success(let snap):
+            statsSnapshot = snap
+            if !snap.isValidTotalPlayed {
+                degraded = true
+            }
         case .failure(let err):
             statsSnapshot = nil
             errors.append(err)
+            degraded = true
         }
 
         let queueCount: Int?
@@ -172,6 +183,7 @@ enum HomeCommand {
         case .failure(let err):
             queueCount = nil
             errors.append(err)
+            degraded = true
         }
 
         if recentRows == nil && statsSnapshot == nil && queueCount == nil, let firstErr = errors.first {
@@ -197,7 +209,7 @@ enum HomeCommand {
             ("queue_count", queueCountVal),
             ("recent_history", recentVal),
         ]
-        if !errors.isEmpty {
+        if degraded {
             pairs.append(("degraded", .bool(true)))
         }
         pairs.append(("help", .array([

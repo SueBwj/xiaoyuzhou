@@ -325,9 +325,9 @@ enum QueueCommands {
             let remainingValue: Value
             if let duration = meta?.durationSeconds,
                status == "present",
-               let played = progress?.seconds
+               let played = progress?.seconds?.flooredInt
             {
-                remainingValue = .integer(max(0, duration - played.flooredInt))
+                remainingValue = .integer(max(0, duration - played))
             } else {
                 remainingValue = .null
             }

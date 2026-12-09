@@ -19,6 +19,7 @@ public actor XYZAXIAccountClient {
 
     private var terminalAuthError: ExporterError?
     private var cachedSession: KeychainSessionCoordinator.Snapshot?
+    private var refreshedFromGeneration: UInt64?
     private var inFlightRefresh: (generation: UInt64, task: Task<StoredCredentials, Error>)?
 
     public init(
@@ -152,35 +153,57 @@ public actor XYZAXIAccountClient {
         if let terminalAuthError {
             throw terminalAuthError
         }
+        if let refreshedFromGeneration {
+            if generation == refreshedFromGeneration,
+               let cached = cachedSession,
+               cached.generation > generation,
+               let fresh = cached.credentials
+            {
+                return fresh
+            }
+            return try latchAndThrow(.authExpired(operation: triggeringOperation.rawValue))
+        }
         if let cached = cachedSession, cached.generation > generation, let fresh = cached.credentials {
+            refreshedFromGeneration = generation
             return fresh
         }
-        if let inFlight = inFlightRefresh, inFlight.generation == generation {
-            return try await inFlight.task.value
-        }
 
-        let transport = self.transport
-        let coordinator = self.coordinator
-        let clock = self.clock
-        let task = Task<StoredCredentials, Error> {
-            try await Self.executeRefresh(
-                current: current,
-                generation: generation,
-                triggeringOperation: triggeringOperation,
-                transport: transport,
-                coordinator: coordinator,
-                clock: clock
-            )
+        let isLeader: Bool
+        let task: Task<StoredCredentials, Error>
+        if let inFlight = inFlightRefresh, inFlight.generation == generation {
+            isLeader = false
+            task = inFlight.task
+        } else {
+            isLeader = true
+            let transport = self.transport
+            let coordinator = self.coordinator
+            let clock = self.clock
+            let created = Task<StoredCredentials, Error> {
+                try await Self.executeRefresh(
+                    current: current,
+                    generation: generation,
+                    triggeringOperation: triggeringOperation,
+                    transport: transport,
+                    coordinator: coordinator,
+                    clock: clock
+                )
+            }
+            inFlightRefresh = (generation: generation, task: created)
+            task = created
         }
-        inFlightRefresh = (generation: generation, task: task)
         defer {
-            if inFlightRefresh?.generation == generation {
+            if isLeader, inFlightRefresh?.generation == generation {
                 inFlightRefresh = nil
             }
         }
         do {
             let updated = try await task.value
-            cachedSession = KeychainSessionCoordinator.Snapshot(generation: generation + 1, credentials: updated)
+            if refreshedFromGeneration == nil {
+                refreshedFromGeneration = generation
+            }
+            if (cachedSession?.generation ?? 0) <= generation {
+                cachedSession = KeychainSessionCoordinator.Snapshot(generation: generation + 1, credentials: updated)
+            }
             return updated
         } catch let err as ExporterError {
             return try latchAndThrow(err)

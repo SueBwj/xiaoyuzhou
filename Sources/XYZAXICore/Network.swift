@@ -93,12 +93,6 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
 public protocol XYZAXITransport: Sendable {
     func send(
         operation: XYZAXIOperation,
-        headers: [String: String],
-        body: Data?
-    ) async throws -> HTTPResponseData
-
-    func send(
-        operation: XYZAXIOperation,
         queryItems: [URLQueryItem],
         headers: [String: String],
         body: Data?
@@ -108,14 +102,10 @@ public protocol XYZAXITransport: Sendable {
 public extension XYZAXITransport {
     func send(
         operation: XYZAXIOperation,
-        queryItems: [URLQueryItem],
         headers: [String: String],
         body: Data?
     ) async throws -> HTTPResponseData {
-        if !queryItems.isEmpty {
-            try XYZAXINetworkPolicy.validateQueryItems(queryItems, operation: operation)
-        }
-        return try await send(operation: operation, headers: headers, body: body)
+        try await send(operation: operation, queryItems: [], headers: headers, body: body)
     }
 }
 
@@ -280,14 +270,6 @@ public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendab
 
     deinit {
         session.invalidateAndCancel()
-    }
-
-    public func send(
-        operation: XYZAXIOperation,
-        headers: [String: String],
-        body: Data?
-    ) async throws -> HTTPResponseData {
-        try await send(operation: operation, queryItems: [], headers: headers, body: body)
     }
 
     public func send(

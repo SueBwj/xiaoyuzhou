@@ -199,6 +199,10 @@ struct HistoryStatsQueueTests {
                             break // not_returned
                         case 5:
                             rows.append(["eid": eid, "pid": "WRONG-POD", "progress": 99]) // pid mismatch -> rejected_anomaly
+                        case 6:
+                            rows.append(["eid": eid, "pid": "pod-6", "progress": -5]) // negative -> rejected_anomaly
+                        case 7:
+                            rows.append(["eid": eid, "pid": "pod-7", "progress": 1e20]) // oversized -> rejected_anomaly
                         default:
                             rows.append(["eid": eid, "pid": "pod-\(num)", "progress": num * 10])
                         }
@@ -236,15 +240,17 @@ struct HistoryStatsQueueTests {
 
             // Check --fields with progress_status in TOON format
             let toonRes = await CLI.runAsync([
-                "history", "list", "--limit", "5", "--fields", "eid,progress_seconds,progress_status"
+                "history", "list", "--limit", "7", "--fields", "eid,progress_seconds,progress_status"
             ], dependencies: deps)
             #expect(toonRes.exitCode == 1)
-            #expect(toonRes.output.contains("rows[5]{eid,progress_seconds,progress_status}:"))
+            #expect(toonRes.output.contains("rows[7]{eid,progress_seconds,progress_status}:"))
             #expect(toonRes.output.contains("  ep-1,0,present\n"))
             #expect(toonRes.output.contains("  ep-2,null,missing\n"))
             #expect(toonRes.output.contains("  ep-3,null,explicit_null\n"))
             #expect(toonRes.output.contains("  ep-4,null,not_returned\n"))
             #expect(toonRes.output.contains("  ep-5,null,rejected_anomaly\n"))
+            #expect(toonRes.output.contains("  ep-6,null,rejected_anomaly\n"))
+            #expect(toonRes.output.contains("  ep-7,null,rejected_anomaly\n"))
         }
     }
 
@@ -275,8 +281,31 @@ struct HistoryStatsQueueTests {
             let pagedJSON = try parseJSONObject(paged.output)
             #expect(pagedJSON["next_cursor"] as? String == "page-3-token")
             #expect(pagedJSON["has_more"] as? Bool == true)
+            let pagedHelp = try #require(pagedJSON["help"] as? [String])
+            #expect(pagedHelp.contains("Pass --cursor <next_cursor> to fetch the next page"))
+            #expect(!pagedHelp.joined().contains("page-3-token"))
 
-            // 2. Repeated cursor anomaly exits 1
+            // 1b. Mid-page slicing withholds next_cursor and adds limit hint
+            HSQMockURLProtocol.reset { req in
+                if req.url.path == "/v1/episode-played/list-history" {
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [
+                            ["episode": ["eid": "ep-a", "pid": "pod-a", "title": "A"]],
+                            ["episode": ["eid": "ep-b", "pid": "pod-b", "title": "B"]],
+                        ],
+                        "loadMoreKey": "next-after-b",
+                    ]))
+                }
+                return .response(status: 200, headers: [:], body: jsonData(["data": [["eid": "ep-a", "pid": "pod-a", "progress": 10]]]))
+            }
+            let sliced = await CLI.runAsync(["history", "list", "--limit", "1", "--format", "json"], dependencies: deps)
+            #expect(sliced.exitCode == 0)
+            let slicedJSON = try parseJSONObject(sliced.output)
+            #expect(slicedJSON["truncated"] as? Bool == true)
+            #expect(slicedJSON["next_cursor"] is NSNull)
+            #expect((slicedJSON["help"] as? [String])?.contains("Increase --limit up to 100 to view more entries") == true)
+
+            // 2. Repeated cursor anomaly and empty-page-with-cursor exit 1
             HSQMockURLProtocol.reset { _ in
                 .response(status: 200, headers: [:], body: jsonData([
                     "data": [["episode": ["eid": "ep-loop", "pid": "pod-loop", "title": "Loop"]]],
@@ -286,6 +315,16 @@ struct HistoryStatsQueueTests {
             let looped = await CLI.runAsync(["history", "list", "--cursor", "page-2-token", "--format", "json"], dependencies: deps)
             #expect(looped.exitCode == 1)
             #expect(try parseJSONObject(looped.output)["code"] as? String == "CURSOR_ANOMALY")
+
+            HSQMockURLProtocol.reset { _ in
+                .response(status: 200, headers: [:], body: jsonData([
+                    "data": [],
+                    "loadMoreKey": "ghost-cursor",
+                ]))
+            }
+            let emptyWithCursor = await CLI.runAsync(["history", "list", "--format", "json"], dependencies: deps)
+            #expect(emptyWithCursor.exitCode == 1)
+            #expect(try parseJSONObject(emptyWithCursor.output)["code"] as? String == "CURSOR_ANOMALY")
 
             // 3. history recent takes 1 page, preserves missing first eid without skipping
             HSQMockURLProtocol.reset { req in
@@ -443,7 +482,7 @@ struct HistoryStatsQueueTests {
                     case "q4":
                         return .response(status: 200, headers: [:], body: jsonData(["data": ["eid": "q4", "pid": "p4", "title": "No Progress", "duration": 300, "podcast": ["pid": "p4", "title": "Show 4"]]]))
                     default:
-                        return .response(status: 200, headers: [:], body: jsonData(["data": ["eid": "q5", "pid": "p5", "title": "No Duration", "podcast": ["pid": "p5", "title": "Show 5"]]]))
+                        return .response(status: 200, headers: [:], body: jsonData(["data": ["eid": eid, "pid": "p5", "title": "No Duration", "podcast": ["pid": "p5", "title": "Show 5"]]]))
                     }
                 case "/v1/playback-progress/list":
                     return .response(status: 200, headers: [:], body: jsonData([
@@ -473,6 +512,56 @@ struct HistoryStatsQueueTests {
             #expect(qRows[2]["remaining_seconds"] as? Int == 600) // progress 0
             #expect(qRows[3]["remaining_seconds"] is NSNull)      // missing progress -> null
             #expect(qRows[4]["remaining_seconds"] is NSNull)      // missing duration -> null
+
+            // 3. Oversized (>=2^63 / 1e20) or negative progress never crashes and leaves remaining_seconds null,
+            //    and >20 queued episodes chunk /v1/playback-progress/list into <=20 batches.
+            let batchIDs = (1...25).map { "qb-\($0)" }
+            let pull25Data = jsonData(["data": ["list": batchIDs, "sha": "sha-25"]])
+            HSQMockURLProtocol.reset { req in
+                switch req.url.path {
+                case "/v1/playlist/pull":
+                    return .response(status: 200, headers: [:], body: pull25Data)
+                case "/v1/episode/get":
+                    let eid = URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "eid" })?.value ?? ""
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": ["eid": eid, "pid": "p-\(eid)", "title": "Queue \(eid)", "duration": 500, "podcast": ["pid": "p-\(eid)", "title": "Show"]],
+                    ]))
+                case "/v1/playback-progress/list":
+                    let eids = (req.bodyJSON?["eids"] as? [String]) ?? []
+                    #expect(!eids.isEmpty && eids.count <= 20)
+                    let rows: [[String: Any]] = eids.map { eid in
+                        if eid == "qb-1" {
+                            return ["eid": eid, "pid": "p-\(eid)", "progress": 1e20]
+                        }
+                        if eid == "qb-2" {
+                            return ["eid": eid, "pid": "p-\(eid)", "progress": 1e19]
+                        }
+                        if eid == "qb-3" {
+                            return ["eid": eid, "pid": "p-\(eid)", "progress": -1]
+                        }
+                        return ["eid": eid, "pid": "p-\(eid)", "progress": 100]
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData(["data": rows]))
+                default:
+                    return .response(status: 404, headers: [:], body: Data())
+                }
+            }
+
+            let queue25Res = await CLI.runAsync(["queue", "list", "--limit", "25", "--format", "json"], dependencies: deps)
+            #expect(queue25Res.exitCode == 1)
+            let queue25JSON = try parseJSONObject(queue25Res.output)
+            #expect(queue25JSON["returned"] as? Int == 25)
+            #expect(queue25JSON["progress_coverage"] as? String == "partial")
+            let q25Rows = try #require(queue25JSON["rows"] as? [[String: Any]])
+            #expect(q25Rows[0]["remaining_seconds"] is NSNull) // 1e20 rejected without overflow crash
+            #expect(q25Rows[1]["remaining_seconds"] is NSNull) // 1e19 rejected without overflow crash
+            #expect(q25Rows[2]["remaining_seconds"] is NSNull) // negative rejected
+            #expect(q25Rows[3]["remaining_seconds"] as? Int == 400)
+            #expect(AccountCommandSupport.ProgressNumber.decimal(9_223_372_036_854_775_808.0).flooredInt == nil)
+            let qProgressCalls = HSQMockURLProtocol.recordedRequests().filter { $0.url.path == "/v1/playback-progress/list" }
+            #expect(qProgressCalls.count == 2)
+            #expect((qProgressCalls[0].bodyJSON?["eids"] as? [String])?.count == 20)
+            #expect((qProgressCalls[1].bodyJSON?["eids"] as? [String])?.count == 5)
         }
     }
 
@@ -547,6 +636,101 @@ struct HistoryStatsQueueTests {
             #expect(!homeRes.output.contains("HOME_UID"))
             #expect(!homeRes.output.contains("HSQ_FRESH_A"))
             #expect(try coordinator.sessionSnapshot().credentials?.accessToken == "HSQ_FRESH_A")
+
+            // 2b. Partial degradation on home:
+            // (a) stats 502 while history & queue succeed -> degraded: true, total_played_seconds: null
+            HSQMockURLProtocol.reset { req in
+                switch req.url.path {
+                case "/v1/episode-played/list-history":
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [["episode": ["eid": "h1", "pid": "p1", "title": "Recent One", "podcast": ["pid": "p1", "title": "Pod"]]]],
+                    ]))
+                case "/v1/playback-progress/list":
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [["eid": "h1", "pid": "p1", "progress": 30]],
+                    ]))
+                case "/v1/profile/get":
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["uid": "HOME_UID"]]))
+                case "/v1/user-stats/get":
+                    return .response(status: 502, headers: [:], body: Data())
+                case "/v1/playlist/pull":
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["list": ["q1"]]]))
+                default:
+                    return .response(status: 404, headers: [:], body: Data())
+                }
+            }
+            let partialStatsHome = await CLI.runAsync(["--format", "json"], dependencies: deps)
+            #expect(partialStatsHome.exitCode == 0)
+            let partialStatsJSON = try parseJSONObject(partialStatsHome.output)
+            #expect(partialStatsJSON["degraded"] as? Bool == true)
+            #expect(partialStatsJSON["total_played_seconds"] is NSNull)
+            #expect(partialStatsJSON["queue_count"] as? Int == 1)
+
+            // (b) progress batch fails and stats returns negative totalPlayedSeconds -> degraded: true
+            HSQMockURLProtocol.reset { req in
+                switch req.url.path {
+                case "/v1/episode-played/list-history":
+                    return .response(status: 200, headers: [:], body: jsonData([
+                        "data": [["episode": ["eid": "h1", "pid": "p1", "title": "Recent One", "podcast": ["pid": "p1", "title": "Pod"]]]],
+                    ]))
+                case "/v1/playback-progress/list":
+                    return .response(status: 500, headers: [:], body: Data())
+                case "/v1/profile/get":
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["uid": "HOME_UID"]]))
+                case "/v1/user-stats/get":
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["totalPlayedSeconds": -1]]))
+                case "/v1/playlist/pull":
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["list": []]]))
+                default:
+                    return .response(status: 404, headers: [:], body: Data())
+                }
+            }
+            let partialProgHome = await CLI.runAsync(["--format", "json"], dependencies: deps)
+            #expect(partialProgHome.exitCode == 0)
+            let partialProgJSON = try parseJSONObject(partialProgHome.output)
+            #expect(partialProgJSON["degraded"] as? Bool == true)
+            #expect(partialProgJSON["total_played_seconds"] is NSNull)
+
+            // 2c. Single-refresh-per-invocation invariant: after refreshing once on 401 in one client lifecycle,
+            //     a subsequent request receiving 401 MUST NOT call /app_auth_tokens.refresh a second time.
+            final class RefreshCount: @unchecked Sendable {
+                private let lock = NSLock()
+                var refreshCalls = 0
+                var profileCalls = 0
+                func incRefresh() -> Int { lock.withLock { refreshCalls += 1; return refreshCalls } }
+                func incProfile() -> Int { lock.withLock { profileCalls += 1; return profileCalls } }
+            }
+            let singleRefreshTracker = RefreshCount()
+            let transport = XYZAXIURLSessionTransport(protocolClasses: [HSQMockURLProtocol.self])
+            let singleRefreshClient = XYZAXIAccountClient(transport: transport, coordinator: coordinator)
+            HSQMockURLProtocol.reset { req in
+                if req.url.path == "/app_auth_tokens.refresh" {
+                    let c = singleRefreshTracker.incRefresh()
+                    return .response(
+                        status: 200,
+                        headers: ["x-jike-access-token": "ONCE_A_\(c)", "x-jike-refresh-token": "ONCE_R_\(c)"],
+                        body: jsonData(["success": true])
+                    )
+                }
+                if req.url.path == "/v1/profile/get" {
+                    let call = singleRefreshTracker.incProfile()
+                    if call == 1 {
+                        return .response(status: 401, headers: [:], body: jsonData(["code": 401]))
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData(["data": ["uid": "U_SINGLE"]]))
+                }
+                return .response(status: 401, headers: [:], body: jsonData(["code": 401]))
+            }
+            let okFirst = try await singleRefreshClient.probeProfile()
+            #expect(okFirst.refreshed == true)
+            do {
+                _ = try await singleRefreshClient.performAuthenticatedRequest(operation: .playlistPull, payload: [:])
+                Issue.record("Second 401 in same invocation must fail with authExpired without refreshing again")
+            } catch let err as ExporterError {
+                #expect(err == .authExpired(operation: XYZAXIOperation.playlistPull.rawValue))
+            }
+            #expect(singleRefreshTracker.refreshCalls == 1)
+            #expect(await singleRefreshClient.latchedTerminalError == .authExpired(operation: XYZAXIOperation.playlistPull.rawValue))
 
             // 3. Challenge 1003 short-circuits cleanly on stats/queue/history
             HSQMockURLProtocol.reset { _ in

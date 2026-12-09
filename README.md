@@ -25,7 +25,7 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an operational, auth, input/output, or incomplete history coverage failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success (including paginated account `history list` with `has_more: true` and bounded account `history summary`), 1 for an operational, auth, input/output, partial account `progress_coverage`, invalid `stats` duration, or partial/unknown local `--input` history coverage failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON.
 
 ### Authentication
 

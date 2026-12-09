@@ -128,10 +128,14 @@ enum AccountCommandSupport {
             }
         }
 
-        var flooredInt: Int {
+        var flooredInt: Int? {
             switch self {
             case .integer(let i): return i
-            case .decimal(let d): return Int(floor(d))
+            case .decimal(let d):
+                guard d.isFinite, d >= 0 else { return nil }
+                let floored = floor(d)
+                guard floored < Double(Int.max) else { return nil }
+                return Int(floored)
             }
         }
     }
@@ -345,7 +349,9 @@ enum AccountCommandSupport {
             return ("present", .integer(i))
         case .number(let d):
             guard d.isFinite, d >= 0 else { return ("rejected_anomaly", nil) }
-            if floor(d) == d && d <= Double(Int.max) {
+            let floored = floor(d)
+            guard floored < Double(Int.max) else { return ("rejected_anomaly", nil) }
+            if floored == d {
                 return ("present", .integer(Int(d)))
             }
             return ("present", .decimal(d))

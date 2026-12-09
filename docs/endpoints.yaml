@@ -7,7 +7,7 @@ capabilities:
   offline_home_help_version:
     evidence: project_design
     status: enabled
-    scope: local CLI only (content-first home when logged in)
+    scope: unauthenticated offline home, help, and version (authenticated home queries account summary)
   auth_qr_login_status_logout:
     evidence: reference_implementation
     status: enabled
