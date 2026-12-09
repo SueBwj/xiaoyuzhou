@@ -50,6 +50,8 @@ Running `xyz-axi` (or `xyz-axi --format json`) without a subcommand checks local
 - `xyz-axi history summary [--max-pages N]` summarizes distinct episodes, podcasts, duplicates, and coverage across up to `max-pages` (default 2, range 1–20) account pages, or summarizes `--input <file>`.
 - `xyz-axi stats [--fields ...]` fetches `GET /v1/profile/get` and `GET /v1/user-stats/get?uid=...`, reporting `total_played_seconds`, `total_played_formatted`, and `total_played_status` (strictly distinguishing `0` from `missing`, `explicit_null`, and `invalid_value`, without exposing raw `uid`).
 - `xyz-axi queue list [--limit N] [--fields ...]` reads `POST /v1/playlist/pull`, resolves `GET /v1/episode/get?eid=...` and `<= 20`-per-batch `/v1/playback-progress/list`, and computes `remaining_seconds` only when both `duration` and `progress` are present and valid (never coercing unknown values to zero).
+- `xyz-axi queue add <eid>` and `xyz-axi queue remove <eid>` idempotently update the playback queue via `POST /v1/playlist/patch` with `sha` optimistic locking (`x-jike-device-id` and `x-jike-device-name`), read-back verification after `ACK`, bounded retries on HTTP 409/`FIX`/`REJECT`, and exit `0` `noop` when already in the target state.
+- `xyz-axi progress set <eid> --seconds <N>` resolves episode `pid` via `GET /v1/episode/get?eid=...` and updates playback progress via `POST /v1/playback-progress/update` with an RFC 3339 `Local-Time` header (rejecting invalid IDs or non-integer/negative `--seconds` with exit `2`).
 
 ### Local history snapshots (`--input`)
 

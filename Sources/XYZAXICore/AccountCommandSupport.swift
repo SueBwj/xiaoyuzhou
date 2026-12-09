@@ -96,6 +96,40 @@ enum AccountCommandSupport {
         return value
     }
 
+    static func parseNonNegativeStrictInt(
+        _ raw: String,
+        flag: String
+    ) throws -> Int {
+        guard !raw.isEmpty,
+              raw.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let value = Int(raw),
+              value >= 0
+        else {
+            throw Failure.invalid("\(flag) requires a non-negative integer")
+        }
+        return value
+    }
+
+    static func validateEpisodeID(_ raw: String) throws -> String {
+        guard !raw.isEmpty,
+              raw.count <= 128,
+              let first = raw.unicodeScalars.first,
+              (first.value >= 48 && first.value <= 57)
+                || (first.value >= 65 && first.value <= 90)
+                || (first.value >= 97 && first.value <= 122),
+              raw.unicodeScalars.allSatisfy({ scalar in
+                  (scalar.value >= 48 && scalar.value <= 57)
+                      || (scalar.value >= 65 && scalar.value <= 90)
+                      || (scalar.value >= 97 && scalar.value <= 122)
+                      || scalar.value == 95
+                      || scalar.value == 45
+              })
+        else {
+            throw Failure.invalid("Invalid episode id")
+        }
+        return raw
+    }
+
     static func sanitizeInlineText(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let scalars = raw.unicodeScalars.map { scalar -> UnicodeScalar in
@@ -375,5 +409,61 @@ enum AccountCommandSupport {
         default:
             throw ExporterError.cursorAnomaly(source: operation, reason: "expected_string_cursor")
         }
+    }
+
+    struct EpisodeMetadata: Sendable {
+        let eid: String
+        let pid: String?
+        let title: String?
+        let podcastTitle: String?
+        let durationSeconds: Int?
+    }
+
+    static func fetchSingleEpisode(
+        client: XYZAXIAccountClient,
+        eid: String
+    ) async throws -> EpisodeMetadata {
+        let (root, _) = try await client.performAuthenticatedRequest(
+            operation: .episodeGet,
+            queryItems: [URLQueryItem(name: "eid", value: eid)]
+        )
+        guard let episodeObj = root.objectValue?["data"]?.objectValue else {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
+        let returnedID = episodeObj["eid"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard returnedID == eid else {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
+
+        let directPid = FieldReader.string("pid", in: episodeObj)
+        let podcastObj = episodeObj["podcast"]?.objectValue
+        let nestedPid = podcastObj.map { FieldReader.string("pid", in: $0) }
+        guard directPid.valid, nestedPid?.valid ?? true else {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
+        let pid: String?
+        if let d = directPid.value, !d.isEmpty {
+            if let n = nestedPid?.value, !n.isEmpty, d != n {
+                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+            }
+            pid = d
+        } else {
+            pid = nestedPid?.value
+        }
+
+        let titleField = FieldReader.string("title", in: episodeObj)
+        let podcastTitleField = podcastObj.map { FieldReader.string("title", in: $0) }
+        let durationField = FieldReader.nonNegativeInt("duration", in: episodeObj)
+        guard titleField.valid, podcastTitleField?.valid ?? true, durationField.valid else {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
+        }
+
+        return EpisodeMetadata(
+            eid: eid,
+            pid: pid,
+            title: sanitizeInlineText(titleField.value),
+            podcastTitle: sanitizeInlineText(podcastTitleField?.value),
+            durationSeconds: durationField.state == .present ? durationField.value : nil
+        )
     }
 }

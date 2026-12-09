@@ -83,6 +83,7 @@ public actor XYZAXIAccountClient {
             queryItems: queryItems,
             headers: Self.appHeaders(
                 credentials: currentCredentials,
+                operation: operation,
                 clock: clock
             ),
             body: bodyData
@@ -106,6 +107,7 @@ public actor XYZAXIAccountClient {
                 queryItems: queryItems,
                 headers: Self.appHeaders(
                     credentials: refreshedCredentials,
+                    operation: operation,
                     clock: clock
                 ),
                 body: bodyData
@@ -342,9 +344,10 @@ public actor XYZAXIAccountClient {
 
     static func appHeaders(
         credentials: StoredCredentials,
+        operation: XYZAXIOperation? = nil,
         clock: () -> Date
     ) -> [String: String] {
-        [
+        var headers = [
             "Host": "api.xiaoyuzhoufm.com",
             "User-Agent": "Xiaoyuzhou/2.98.0 (build:2908; iOS 26.2.1)",
             "Market": "AppStore",
@@ -369,6 +372,10 @@ public actor XYZAXIAccountClient {
             "Local-Time": isoTimestamp(clock()),
             "Timezone": "Asia/Shanghai",
         ]
+        if operation == .playlistPatch {
+            headers["x-jike-device-name"] = "xyz-axi"
+        }
+        return headers
     }
 
     static func refreshHeaders(
