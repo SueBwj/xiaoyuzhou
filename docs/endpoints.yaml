@@ -1,5 +1,5 @@
-# Offline stage; these are evidence categories, not enabled network routes.
-review_date: 2026-12-08
+# Capability ledger for xyz-axi (part auth-and-live-smoke).
+review_date: 2026-12-09
 live_public: not_run
 live_account_read: not_run
 live_account_write: not_run
@@ -8,6 +8,11 @@ capabilities:
     evidence: project_design
     status: enabled
     scope: local CLI only
+  auth_qr_login_status_logout:
+    evidence: reference_implementation
+    status: enabled
+    scope: web-api QR auth, local non-synchronizable Keychain, cross-process 401 refresh lock, and GET /v1/profile/get probe
+    live_verification: not_run
   episode_subscription_history_recommendation_stats_queue_transcript_comments:
     evidence: reference_implementation
     status: unsupported

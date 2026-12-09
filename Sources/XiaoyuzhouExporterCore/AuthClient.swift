@@ -5,7 +5,6 @@ import Foundation
 /// - Export operations reuse Keychain credentials, perform at most one token refresh per
 ///   explicitly expired request, atomically save refreshed credentials before retrying once,
 ///   and stop immediately on 403, captcha/challenge, refresh failure, or unreadable credentials.
-@_spi(OfflineSessionTesting)
 public protocol RefreshClaimStore: Sendable {
     // A successful claim must be durable before it is returned; an uncertain claim stays unavailable.
     func claim(_ credentials: StoredCredentials, generation: UInt64) throws -> String?
@@ -449,11 +448,11 @@ enum SMSInput {
     }
 }
 
-struct SessionTokens: Sendable {
-    let access: String
-    let refresh: String
+public struct SessionTokens: Sendable {
+    public let access: String
+    public let refresh: String
 
-    init?(access: [String], refresh: [String]) {
+    public init?(access: [String], refresh: [String]) {
         func unique(_ candidates: [String]) -> String? {
             let values = Set(candidates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
             guard values.count == 1, let value = values.first, !value.isEmpty,
@@ -467,7 +466,7 @@ struct SessionTokens: Sendable {
         self.refresh = refresh
     }
 
-    func credentials(deviceID: String, clock: () -> Date) -> StoredCredentials {
+    public func credentials(deviceID: String, clock: () -> Date) -> StoredCredentials {
         StoredCredentials(accessToken: access, refreshToken: refresh, deviceId: deviceID, savedAt: isoTimestamp(clock()))
     }
 }

@@ -92,13 +92,13 @@ public final class OfflineSessionStore: CredentialStore, QRConditionalCredential
         try locked { Snapshot(generation: $0.generation, credentials: $0.credentials) }
     }
 
-    func snapshot() throws -> QRSessionSnapshot {
+    public func snapshot() throws -> QRSessionSnapshot {
         let snapshot = try sessionSnapshot()
         guard snapshot.credentials == nil else { throw Failure.existing }
         return QRSessionSnapshot(revision: String(snapshot.generation), credentials: nil)
     }
 
-    func commit(_ credentials: StoredCredentials, ifRevisionIs revision: String) throws -> Bool {
+    public func commit(_ credentials: StoredCredentials, ifRevisionIs revision: String) throws -> Bool {
         try locked { record in
             guard String(record.generation) == revision, record.credentials == nil,
                   record.generation < UInt64.max else { return false }
