@@ -123,6 +123,43 @@ private final class StubTerminalIO: TerminalIO, @unchecked Sendable {
     func readHiddenLine(prompt: String) -> String? { nil }
 }
 
+private final class CountingKeychainOperations: KeychainItemOperations, @unchecked Sendable {
+    private let lock = NSLock()
+    private let base: FakeSecItemClient
+    private var copyMatchingCalls = 0
+    private var deleteCalls = 0
+    var forcedDeleteStatus: OSStatus?
+
+    init(_ base: FakeSecItemClient) {
+        self.base = base
+    }
+
+    var readCount: Int { lock.withLock { copyMatchingCalls } }
+    var removeCount: Int { lock.withLock { deleteCalls } }
+
+    func resetCounts() {
+        lock.withLock {
+            copyMatchingCalls = 0
+            deleteCalls = 0
+        }
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (status: OSStatus, result: AnyObject?) {
+        lock.withLock { copyMatchingCalls += 1 }
+        return base.copyMatching(query)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus { base.add(attributes) }
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus { base.update(query, attributes: attributes) }
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.withLock { deleteCalls += 1 }
+        if let forced = forcedDeleteStatus {
+            return forced
+        }
+        return base.delete(query)
+    }
+}
+
 private func parseJSON(_ output: String) throws -> [String: Any] {
     try #require(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
 }
@@ -139,11 +176,37 @@ struct XYZAXIAuthTests {
 
     @Test("Allowlist permits only pinned auth/profile endpoints and transport blocks proxies, cookies, and redirects")
     func networkPolicyAndTransportHardening() async throws {
-        for op in XYZAXIOperation.allCases {
-            var req = URLRequest(url: op.url)
-            req.httpMethod = op.method
-            try XYZAXINetworkPolicy.validate(request: req, operation: op)
-            #expect(try XYZAXINetworkPolicy.resolveOperation(url: op.url, method: op.method) == op)
+        let pinned: [(op: XYZAXIOperation, url: String, method: String)] = [
+            (.qrCreate, "https://web-api.xiaoyuzhoufm.com/v1/auth/qrcode/create", "POST"),
+            (.qrPoll, "https://web-api.xiaoyuzhoufm.com/v1/auth/qrcode/login", "POST"),
+            (.webGetMe, "https://web-api.xiaoyuzhoufm.com/web/user/get-me", "GET"),
+            (.refreshToken, "https://api.xiaoyuzhoufm.com/app_auth_tokens.refresh", "POST"),
+            (.profileGet, "https://api.xiaoyuzhoufm.com/v1/profile/get", "GET"),
+        ]
+        #expect(pinned.count == XYZAXIOperation.allCases.count)
+        for entry in pinned {
+            let url = try #require(URL(string: entry.url))
+            var req = URLRequest(url: url)
+            req.httpMethod = entry.method
+            try XYZAXINetworkPolicy.validate(request: req, operation: entry.op)
+            #expect(try XYZAXINetworkPolicy.resolveOperation(url: url, method: entry.method) == entry.op)
+        }
+
+        let mismatchedValidation: [(XYZAXIOperation, String, String)] = [
+            (.profileGet, "https://web-api.xiaoyuzhoufm.com/v1/profile/get", "GET"),
+            (.profileGet, "https://api.xiaoyuzhoufm.com/v1/profile/get", "POST"),
+            (.qrCreate, "https://web-api.xiaoyuzhoufm.com/v1/auth/qrcode/login", "POST"),
+            (.webGetMe, "https://web-api.xiaoyuzhoufm.com/web/user/get-me?x=1", "GET"),
+            (.refreshToken, "http://api.xiaoyuzhoufm.com/app_auth_tokens.refresh", "POST"),
+            (.profileGet, "https://api.xiaoyuzhoufm.com:443/v1/profile/get", "GET"),
+            (.profileGet, "https://user:pass@api.xiaoyuzhoufm.com/v1/profile/get", "GET"),
+        ]
+        for (op, rawURL, method) in mismatchedValidation {
+            var badReq = URLRequest(url: try #require(URL(string: rawURL)))
+            badReq.httpMethod = method
+            #expect(throws: ExporterError.self) {
+                try XYZAXINetworkPolicy.validate(request: badReq, operation: op)
+            }
         }
 
         let forbidden: [(String, String)] = [
@@ -191,11 +254,37 @@ struct XYZAXIAuthTests {
         let payloads = [
             "https://h5.xiaoyuzhoufm.com/oauth?qrcode_id=abc123",
             "https://accounts.xiaoyuzhoufm.com/oauth?qrcode_id=" + String(repeating: "x", count: 70),
+            "https://accounts.xiaoyuzhoufm.com/oauth?qrcode_id=" + String(repeating: "v", count: 145),
         ]
         let detector = try #require(CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
 
         for payload in payloads {
             let matrix = try TerminalQR.encode(Array(payload.utf8))
+            let size = matrix.size
+            // Verify horizontal & vertical timing patterns remain intact (alternating starting with dark at index 8).
+            for i in 8..<(size - 8) {
+                #expect(matrix[6, i] == (i % 2 == 0), "Horizontal timing pattern corrupted at col \(i) for size \(size)")
+                #expect(matrix[i, 6] == (i % 2 == 0), "Vertical timing pattern corrupted at row \(i) for size \(size)")
+            }
+            // Verify Copy 1 (top-left) and Copy 2 (bottom-left + top-right) format-info modules agree bit-for-bit.
+            for i in 0..<15 {
+                let copy1: Bool
+                if i < 6 {
+                    copy1 = matrix[8, i]
+                } else if i < 8 {
+                    copy1 = matrix[8, i + 1]
+                } else if i == 8 {
+                    copy1 = matrix[7, 8]
+                } else {
+                    copy1 = matrix[14 - i, 8]
+                }
+                let copy2 = i < 7 ? matrix[size - 1 - i, 8] : matrix[8, size - 15 + i]
+                #expect(copy1 == copy2, "Format info mismatch at bit index \(i) for size \(size)")
+            }
+            if payload.utf8.count > 180 {
+                #expect(size == 57) // Version 10
+            }
+
             let rendered = TerminalQR.renderTerminal(matrix, quietZone: 2)
             #expect(rendered.contains("█") || rendered.contains("▀") || rendered.contains("▄"))
 
@@ -281,17 +370,20 @@ struct XYZAXIAuthTests {
                 #expect(!res.output.contains(marker))
             }
 
-            let badServiceDeps = AuthServiceDependencies(
-                io: StubTerminalIO(hasPrivateTerminal: true),
-                transport: transport,
-                keychainOperations: secItem,
-                coordinationDirectory: dir,
-                environment: [KeychainConfiguration.serviceEnvVar: "bad service/name"]
-            )
-            let badServiceRes = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: badServiceDeps)
-            #expect(badServiceRes.exitCode == 2)
-            #expect(badServiceRes.output.contains("VALIDATION_ERROR"))
-            #expect(!badServiceRes.output.contains("bad service/name"))
+            for invalidService in ["bad service/name", "valid.service\n", "\nvalid.service", ""] {
+                let badServiceDeps = AuthServiceDependencies(
+                    io: StubTerminalIO(hasPrivateTerminal: true),
+                    transport: transport,
+                    keychainOperations: secItem,
+                    coordinationDirectory: dir,
+                    environment: [KeychainConfiguration.serviceEnvVar: invalidService]
+                )
+                let badServiceRes = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: badServiceDeps)
+                #expect(badServiceRes.exitCode == 2)
+                #expect(badServiceRes.output.contains("VALIDATION_ERROR"))
+                #expect(!badServiceRes.output.contains("bad service/name"))
+                #expect(!badServiceRes.output.contains("valid.service"))
+            }
             #expect(XYZAXIMockURLProtocol.recordedRequests().isEmpty)
         }
     }
@@ -300,6 +392,7 @@ struct XYZAXIAuthTests {
     func qrLoginThenStatusThenLogoutRoundTrip() async throws {
         try await withTempDir { dir in
             let secItem = FakeSecItemClient()
+            let countingOps = CountingKeychainOperations(secItem)
             let defaultCreds = StoredCredentials(
                 accessToken: "DEFAULT_ACCESS_DO_NOT_TOUCH",
                 refreshToken: "DEFAULT_REFRESH_DO_NOT_TOUCH",
@@ -358,7 +451,7 @@ struct XYZAXIAuthTests {
             let deps = AuthServiceDependencies(
                 io: io,
                 transport: transport,
-                keychainOperations: secItem,
+                keychainOperations: countingOps,
                 coordinationDirectory: dir,
                 environment: [KeychainConfiguration.serviceEnvVar: isolatedService],
                 deviceIdGenerator: { "RANDOM-DEVICE-UUID-1" },
@@ -367,8 +460,10 @@ struct XYZAXIAuthTests {
                 monotonicSleep: { clock.advance(to: $0) }
             )
 
+            countingOps.resetCounts()
             let loginRes = await CLI.runAsync(["auth", "login", "--format", "json"], dependencies: deps)
             #expect(loginRes.exitCode == 0)
+            #expect(countingOps.readCount == 1)
             let loginJSON = try parseJSON(loginRes.output)
             #expect(loginJSON["mode"] as? String == "qr")
             #expect(loginJSON["status"] as? String == "session_established")
@@ -405,14 +500,16 @@ struct XYZAXIAuthTests {
                 #expect(!stateText.contains(secret))
             }
 
-            // Process B: auth status reuses Keychain and executes minimal probe (TOON & JSON equivalent).
+            // Process B: auth status reuses Keychain with a single read and executes minimal probe (TOON & JSON equivalent).
             XYZAXIMockURLProtocol.reset { req in
                 #expect(req.url.path == "/v1/profile/get")
                 #expect(req.headers["x-jike-access-token"] == "QR_SECRET_ACCESS_1")
                 return .response(status: 200, headers: [:], body: jsonData(["data": ["uid": "UID_MATCHED_1", "nickname": "PrivateName"]]))
             }
+            countingOps.resetCounts()
             let statusJSONRes = await CLI.runAsync(["--format", "json", "auth", "status"], dependencies: deps)
             #expect(statusJSONRes.exitCode == 0)
+            #expect(countingOps.readCount == 1)
             let statusJSON = try parseJSON(statusJSONRes.output)
             #expect(statusJSON["authenticated"] as? Bool == true)
             #expect(statusJSON["status"] as? String == "authenticated")
@@ -429,19 +526,30 @@ struct XYZAXIAuthTests {
             #expect(statusTOONRes.output.contains("authenticated: true"))
             #expect(statusTOONRes.output.contains("probe: ok"))
 
-            // Process C: auth logout removes only isolated item with revocation: local_only.
+            // Process C: auth logout removes only isolated item directly via delete() with revocation: local_only.
             XYZAXIMockURLProtocol.reset { _ in
                 Issue.record("Logout must not make network requests")
                 return .response(status: 500, headers: [:], body: Data())
             }
+            countingOps.resetCounts()
             let logoutRes = await CLI.runAsync(["auth", "logout", "--format", "json"], dependencies: deps)
             #expect(logoutRes.exitCode == 0)
+            #expect(countingOps.readCount == 0)
+            #expect(countingOps.removeCount == 1)
             let logoutJSON = try parseJSON(logoutRes.output)
             #expect(logoutJSON["authenticated"] as? Bool == false)
             #expect(logoutJSON["status"] as? String == "logged_out")
             #expect(logoutJSON["had_session"] as? Bool == true)
             #expect(logoutJSON["revocation"] as? String == "local_only")
             #expect(XYZAXIMockURLProtocol.recordedRequests().isEmpty)
+
+            // Keychain delete failure reports CREDENTIAL_SAVE_FAILED without claiming logged_out.
+            countingOps.forcedDeleteStatus = errSecIO
+            let failedLogout = await CLI.runAsync(["auth", "logout", "--format", "json"], dependencies: deps)
+            #expect(failedLogout.exitCode == 1)
+            let failedLogoutJSON = try parseJSON(failedLogout.output)
+            #expect(failedLogoutJSON["code"] as? String == "CREDENTIAL_SAVE_FAILED")
+            countingOps.forcedDeleteStatus = nil
 
             // Default Keychain service remains untouched.
             let defaultLoaded = try KeychainCredentialStore(service: KeychainConfiguration.defaultService, account: KeychainConfiguration.defaultAccount, operations: secItem).load()
@@ -497,6 +605,12 @@ struct XYZAXIAuthTests {
                     default:
                         return .response(status: 200, headers: [:], body: jsonData(["data": ["uid": "UID_APP"]]))
                     }
+                },
+                CaseSpec(name: "server_cancelled", expectedCode: "AUTH_CANCELLED", confirmReplace: true) { req in
+                    if req.url.path == "/v1/auth/qrcode/create" {
+                        return .response(status: 200, headers: [:], body: jsonData(["id": "s-cancel", "url": "https://h5.xiaoyuzhoufm.com/oauth?qrcode_id=s-cancel"]))
+                    }
+                    return .response(status: 200, headers: [:], body: jsonData(["status": "CANCELLED"]))
                 },
                 CaseSpec(name: "used_without_tokens", expectedCode: "AUTH_QR_USED", confirmReplace: true) { req in
                     if req.url.path == "/v1/auth/qrcode/create" {
@@ -621,19 +735,42 @@ struct XYZAXIAuthTests {
             #expect(snapAfter.generation == 2)
             #expect(snapAfter.credentials?.accessToken == "FRESH_ACCESS_2")
 
-            // 2. 429 never triggers refresh and preserves credentials.
-            XYZAXIMockURLProtocol.reset { _ in
-                .response(status: 429, headers: ["Retry-After": "30"], body: jsonData(["code": 429]))
+            // 2. Indeterminate errors emit authenticated: null (not false), while confirmed rejections emit false.
+            let indeterminateCases: [(String, MockProtocolResult)] = [
+                ("rate_limited_429", .response(status: 429, headers: ["Retry-After": "30"], body: jsonData(["code": 429]))),
+                ("server_502", .response(status: 502, headers: [:], body: Data())),
+                ("transport_error", .error(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))),
+                ("invalid_shape", .response(status: 200, headers: [:], body: Data("not-json".utf8))),
+            ]
+            for (name, reply) in indeterminateCases {
+                XYZAXIMockURLProtocol.reset { _ in reply }
+                let res = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: deps)
+                #expect(res.exitCode == 1, "Expected exit 1 for \(name)")
+                let json = try parseJSON(res.output)
+                #expect(json["authenticated"] is NSNull, "Expected authenticated: null for \(name), got \(json["authenticated"] ?? "nil")")
+                #expect(XYZAXIMockURLProtocol.recordedRequests().map(\.url.path) == ["/v1/profile/get"])
+                #expect(try coordinator.sessionSnapshot().credentials?.accessToken == "FRESH_ACCESS_2")
             }
-            let rateLimitedRes = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: deps)
-            #expect(rateLimitedRes.exitCode == 1)
-            #expect(XYZAXIMockURLProtocol.recordedRequests().map(\.url.path) == ["/v1/profile/get"])
-            #expect(try coordinator.sessionSnapshot().credentials?.accessToken == "FRESH_ACCESS_2")
 
-            // 3. Terminal auth error (403 / challenge / double-401) latches circuit breaker on shared client.
-            for mode in ["forbidden", "challenge", "double401"] {
+            secItem.forcedReadStatus = errSecIO
+            let kcErrRes = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: deps)
+            #expect(kcErrRes.exitCode == 1)
+            let kcErrJSON = try parseJSON(kcErrRes.output)
+            #expect(kcErrJSON["authenticated"] is NSNull)
+            #expect(kcErrJSON["code"] as? String == "CREDENTIAL_UNREADABLE")
+            secItem.forcedReadStatus = nil
+
+            XYZAXIMockURLProtocol.reset { _ in .response(status: 403, headers: [:], body: jsonData(["code": 403])) }
+            let forbiddenStatus = await CLI.runAsync(["auth", "status", "--format", "json"], dependencies: deps)
+            #expect(forbiddenStatus.exitCode == 1)
+            #expect(try parseJSON(forbiddenStatus.output)["authenticated"] as? Bool == false)
+
+            // 3. Terminal auth error (403 / challenge / double-401) and every post-claim refresh failure latch the circuit breaker.
+            let cbModes = ["forbidden", "challenge", "double401", "refresh_502", "refresh_429", "refresh_transport", "refresh_save_fail"]
+            for mode in cbModes {
                 let subDir = dir.appendingPathComponent("cb-\(mode)", isDirectory: true)
-                let subCoord = KeychainSessionCoordinator(operations: FakeSecItemClient(), coordinationDirectory: subDir)
+                let subSec = FakeSecItemClient()
+                let subCoord = KeychainSessionCoordinator(operations: subSec, coordinationDirectory: subDir)
                 try subCoord.save(initial)
                 let sharedClient = XYZAXIAccountClient(transport: transport, coordinator: subCoord)
 
@@ -645,7 +782,19 @@ struct XYZAXIAuthTests {
                         return .response(status: 400, headers: [:], body: jsonData(["code": 1003, "message": "captcha"]))
                     }
                     if req.url.path == "/app_auth_tokens.refresh" {
-                        return .response(status: 200, headers: ["x-jike-access-token": "STILL_BAD_A", "x-jike-refresh-token": "STILL_BAD_R"], body: jsonData(["success": true]))
+                        switch mode {
+                        case "refresh_502":
+                            return .response(status: 502, headers: [:], body: Data())
+                        case "refresh_429":
+                            return .response(status: 429, headers: [:], body: jsonData(["code": 429]))
+                        case "refresh_transport":
+                            return .error(NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+                        default:
+                            if mode == "refresh_save_fail" {
+                                subSec.forcedSaveStatus = errSecIO
+                            }
+                            return .response(status: 200, headers: ["x-jike-access-token": "STILL_BAD_A", "x-jike-refresh-token": "STILL_BAD_R"], body: jsonData(["success": true]))
+                        }
                     }
                     return .response(status: 401, headers: [:], body: jsonData(["code": 401]))
                 }
@@ -654,18 +803,22 @@ struct XYZAXIAuthTests {
                     _ = try await sharedClient.probeProfile()
                     Issue.record("Expected first probe to fail for \(mode)")
                 } catch {}
+                subSec.forcedSaveStatus = nil
+                let expectedFirstCalls = switch mode {
+                case "forbidden", "challenge": 1
+                case "double401": 3
+                default: 2
+                }
                 let countAfterFirst = XYZAXIMockURLProtocol.recordedRequests().count
-                #expect(countAfterFirst == (mode == "double401" ? 3 : 1))
+                #expect(countAfterFirst == expectedFirstCalls, "Unexpected call count for \(mode)")
 
                 // Second request MUST short-circuit immediately with ZERO outbound HTTP requests.
                 do {
                     _ = try await sharedClient.probeProfile()
                     Issue.record("Expected second probe to short-circuit for \(mode)")
-                } catch let err as ExporterError {
-                    #expect(XYZAXIAccountClient.isTerminalAuthError(err))
-                }
-                #expect(XYZAXIMockURLProtocol.recordedRequests().count == countAfterFirst)
-                #expect(await sharedClient.latchedTerminalError != nil)
+                } catch {}
+                #expect(XYZAXIMockURLProtocol.recordedRequests().count == countAfterFirst, "Circuit breaker failed to stop outbound request for \(mode)")
+                #expect(await sharedClient.latchedTerminalError != nil, "Expected latchedTerminalError for \(mode)")
             }
         }
     }

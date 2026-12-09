@@ -150,19 +150,11 @@ private actor ProbeTransport: XYZAXITransport {
                 body: bytes
             )
         case .profileGet:
-            if mode == "relogin-profile" || headers["x-jike-access-token"] == "probe-access-v2" {
+            if headers["x-jike-access-token"] == "probe-access-v2" {
                 let bytes = try JSONSerialization.data(withJSONObject: ["data": ["uid": "probe-uid-1"]])
                 return HTTPResponseData(statusCode: 200, headers: [:], body: bytes)
             }
-            if headers["x-jike-access-token"] == "probe-access-v1" && (mode == "login" || mode == "ok" || mode == "hold-read") {
-                if mode == "hold-read" {
-                    emit("snapshot")
-                    guard readLine() == "continue" else {
-                        throw ExporterError.transportFailure(operation: operation.rawValue, detail: "aborted")
-                    }
-                    let bytes = try JSONSerialization.data(withJSONObject: ["code": 401])
-                    return HTTPResponseData(statusCode: 401, headers: [:], body: bytes)
-                }
+            if headers["x-jike-access-token"] == "probe-access-v1" && (mode == "login" || mode == "ok") {
                 let bytes = try JSONSerialization.data(withJSONObject: ["data": ["uid": "probe-uid-1"]])
                 return HTTPResponseData(statusCode: 200, headers: [:], body: bytes)
             }

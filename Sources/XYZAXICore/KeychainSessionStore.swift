@@ -26,7 +26,14 @@ public enum KeychainConfiguration {
 
     public static func isValidServiceName(_ value: String) -> Bool {
         guard !value.isEmpty, value.utf8.count <= 128 else { return false }
-        return value.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil
+        return value.utf8.allSatisfy { byte in
+            (65...90).contains(byte)
+                || (97...122).contains(byte)
+                || (48...57).contains(byte)
+                || byte == 46
+                || byte == 95
+                || byte == 45
+        }
     }
 
     public static func defaultCoordinationDirectory(
@@ -58,12 +65,6 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
         public let credentials: StoredCredentials?
     }
 
-    public enum SaveFault: Sendable {
-        case none
-        case beforeCommit
-        case afterKeychainSave
-    }
-
     private struct CoordinationRecord: Codable {
         var generation: UInt64
         var claim: String?
@@ -74,14 +75,12 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
     private let keychainOperations: KeychainItemOperations
     private let keychainStore: KeychainCredentialStore
     private let coordinationDirectory: URL
-    private let saveFault: SaveFault
 
     public init(
         service: String = KeychainConfiguration.defaultService,
         account: String = KeychainConfiguration.defaultAccount,
         operations: KeychainItemOperations = SystemKeychainOperations(),
-        coordinationDirectory: URL? = nil,
-        saveFault: SaveFault = .none
+        coordinationDirectory: URL? = nil
     ) {
         self.service = service
         self.account = account
@@ -93,7 +92,6 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
         )
         self.coordinationDirectory = coordinationDirectory
             ?? KeychainConfiguration.defaultCoordinationDirectory(service: service, account: account)
-        self.saveFault = saveFault
     }
 
     public func load() throws -> StoredCredentials? {
@@ -105,13 +103,7 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
             guard record.generation < UInt64.max else {
                 throw ExporterError.credentialSaveFailed(status: Int(errSecInternalError))
             }
-            if case .beforeCommit = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             try keychainStore.save(credentials)
-            if case .afterKeychainSave = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             record.generation += 1
             record.claim = nil
             try persistCoordinationRecord(record)
@@ -128,8 +120,16 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
             guard record.generation < UInt64.max else {
                 throw ExporterError.credentialSaveFailed(status: Int(errSecInternalError))
             }
-            let existed = try keychainItemExists()
-            try keychainStore.clear()
+            let status = keychainOperations.delete(keychainStore.baseQuery())
+            let existed: Bool
+            switch status {
+            case errSecSuccess:
+                existed = true
+            case errSecItemNotFound:
+                existed = false
+            default:
+                throw ExporterError.credentialSaveFailed(status: Int(status))
+            }
             record.generation += 1
             record.claim = nil
             try persistCoordinationRecord(record)
@@ -155,13 +155,7 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
                   record.generation < UInt64.max else {
                 return false
             }
-            if case .beforeCommit = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             try keychainStore.save(credentials)
-            if case .afterKeychainSave = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             record.generation += 1
             record.claim = nil
             try persistCoordinationRecord(record)
@@ -196,28 +190,11 @@ public final class KeychainSessionCoordinator: CredentialStore, QRConditionalCre
                   record.generation < UInt64.max else {
                 throw ExporterError.refreshFailed(operation: XYZAXIOperation.refreshToken.rawValue, status: nil)
             }
-            if case .beforeCommit = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             try keychainStore.save(credentials)
-            if case .afterKeychainSave = saveFault {
-                throw ExporterError.credentialSaveFailed(status: Int(errSecIO))
-            }
             record.generation += 1
             record.claim = nil
             try persistCoordinationRecord(record)
         }
-    }
-
-    private func keychainItemExists() throws -> Bool {
-        let (status, _) = keychainOperations.copyMatching(keychainStore.baseQuery())
-        if status == errSecItemNotFound {
-            return false
-        }
-        if status == errSecSuccess {
-            return true
-        }
-        throw ExporterError.credentialUnreadable(reason: "keychain_status", status: Int(status))
     }
 
     private func withLock<T>(_ body: (inout CoordinationRecord) throws -> T) throws -> T {

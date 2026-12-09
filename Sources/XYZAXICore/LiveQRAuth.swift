@@ -14,17 +14,11 @@ public final class LiveQRAuthTransport: QRLoginTransport, @unchecked Sendable {
 
     public init(
         transport: XYZAXITransport = XYZAXIURLSessionTransport(),
-        existingDeviceId: String? = nil,
         deviceIdGenerator: @Sendable () -> String = { UUID().uuidString },
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.transport = transport
-        let trimmedExisting = existingDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let trimmedExisting, !trimmedExisting.isEmpty {
-            self.pendingDeviceID = trimmedExisting
-        } else {
-            self.pendingDeviceID = deviceIdGenerator()
-        }
+        self.pendingDeviceID = deviceIdGenerator()
         self.clock = clock
     }
 

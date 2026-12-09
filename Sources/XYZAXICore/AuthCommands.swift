@@ -11,7 +11,6 @@ public struct AuthServiceDependencies: @unchecked Sendable {
     public let clock: @Sendable () -> Date
     public let monotonicNow: @Sendable () -> ContinuousClock.Instant
     public let monotonicSleep: @Sendable (ContinuousClock.Instant) async throws -> Void
-    public let presentationOverride: QRLoginPresentation?
 
     public init(
         io: TerminalIO = StandardTerminalIO(),
@@ -24,8 +23,7 @@ public struct AuthServiceDependencies: @unchecked Sendable {
         monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         monotonicSleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
             try await ContinuousClock().sleep(until: $0)
-        },
-        presentationOverride: QRLoginPresentation? = nil
+        }
     ) {
         self.io = io
         self.transport = transport
@@ -36,7 +34,6 @@ public struct AuthServiceDependencies: @unchecked Sendable {
         self.clock = clock
         self.monotonicNow = monotonicNow
         self.monotonicSleep = monotonicSleep
-        self.presentationOverride = presentationOverride
     }
 }
 
@@ -168,10 +165,8 @@ enum AuthCommands {
                 return failure("CREDENTIAL_UNREADABLE", "Failed to initialize Keychain session store")
             }
 
-            let existingDeviceId = try? coordinator.sessionSnapshot().credentials?.deviceId
             let qrTransport = LiveQRAuthTransport(
                 transport: dependencies.transport,
-                existingDeviceId: existingDeviceId,
                 deviceIdGenerator: dependencies.deviceIdGenerator,
                 clock: dependencies.clock
             )
@@ -181,7 +176,7 @@ enum AuthCommands {
                 sleep: dependencies.monotonicSleep,
                 wallClock: dependencies.clock
             )
-            let presentation = dependencies.presentationOverride ?? LiveQRPresentation(io: dependencies.io)
+            let presentation = LiveQRPresentation(io: dependencies.io)
             do {
                 try await qrLogin.run(
                     store: coordinator,
@@ -216,18 +211,18 @@ enum AuthCommands {
                 if case .invalidArguments(let msg) = err {
                     return validationError(msg)
                 }
-                return failure(err.code.uppercased(), err.description, extra: [("authenticated", .bool(false))])
+                return failure(err.code.uppercased(), err.description, extra: [("authenticated", .null)])
             } catch {
-                return failure("CREDENTIAL_UNREADABLE", "Failed to initialize Keychain session store", extra: [("authenticated", .bool(false))])
+                return failure("CREDENTIAL_UNREADABLE", "Failed to initialize Keychain session store", extra: [("authenticated", .null)])
             }
 
             let snapshot: KeychainSessionCoordinator.Snapshot
             do {
                 snapshot = try coordinator.sessionSnapshot()
             } catch let err as ExporterError {
-                return failure(err.code.uppercased(), err.description, extra: [("authenticated", .bool(false))])
+                return failure(err.code.uppercased(), err.description, extra: [("authenticated", .null)])
             } catch {
-                return failure("CREDENTIAL_UNREADABLE", "Failed to read Keychain session", extra: [("authenticated", .bool(false))])
+                return failure("CREDENTIAL_UNREADABLE", "Failed to read Keychain session", extra: [("authenticated", .null)])
             }
 
             guard snapshot.credentials != nil else {
@@ -244,6 +239,7 @@ enum AuthCommands {
             let client = XYZAXIAccountClient(
                 transport: dependencies.transport,
                 coordinator: coordinator,
+                initialSession: snapshot,
                 clock: dependencies.clock
             )
             do {
@@ -258,9 +254,10 @@ enum AuthCommands {
                 ])
                 return Result(output: Renderer.render(value, format: format), exitCode: 0)
             } catch let err as ExporterError {
-                return failure(err.code.uppercased(), err.description, extra: [("authenticated", .bool(false))])
+                let authState: Value = isConfirmedUnauthenticated(err) ? .bool(false) : .null
+                return failure(err.code.uppercased(), err.description, extra: [("authenticated", authState)])
             } catch {
-                return failure("AUTH_FAILED", "Account probe failed", extra: [("authenticated", .bool(false))])
+                return failure("AUTH_FAILED", "Account probe failed", extra: [("authenticated", .null)])
             }
 
         case "logout":
@@ -313,6 +310,15 @@ enum AuthCommands {
             operations: dependencies.keychainOperations,
             coordinationDirectory: dir
         )
+    }
+
+    private static func isConfirmedUnauthenticated(_ error: ExporterError) -> Bool {
+        switch error {
+        case .notLoggedIn, .authExpired, .refreshFailed, .forbidden:
+            return true
+        default:
+            return false
+        }
     }
 
     private static func mapQRFailureCode(_ failure: QRLogin.Failure) -> String {

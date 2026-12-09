@@ -18,7 +18,6 @@ public enum TerminalQR {
     }
 
     // Version specs for Error Correction Level M (versions 1...10).
-    // (totalCodewords, ecCodewordsPerBlock, group1Blocks, group1Data, group2Blocks, group2Data, alignments)
     private struct VersionSpec {
         let version: Int
         let dataCapacityBytes: Int
@@ -374,6 +373,8 @@ public enum TerminalQR {
                 grid[8 * size + i] = dark
             } else if i < 8 {
                 grid[8 * size + i + 1] = dark
+            } else if i == 8 {
+                grid[7 * size + 8] = dark
             } else {
                 grid[(14 - i) * size + 8] = dark
             }

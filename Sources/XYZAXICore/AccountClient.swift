@@ -23,10 +23,12 @@ public actor XYZAXIAccountClient {
     public init(
         transport: XYZAXITransport = XYZAXIURLSessionTransport(),
         coordinator: KeychainSessionCoordinator,
+        initialSession: KeychainSessionCoordinator.Snapshot? = nil,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.transport = transport
         self.coordinator = coordinator
+        self.cachedSession = initialSession
         self.clock = clock
     }
 
@@ -150,30 +152,27 @@ public actor XYZAXIAccountClient {
         do {
             response = try await transport.send(operation: .refreshToken, headers: headers, body: nil)
         } catch let err as ExporterError {
-            throw err
+            return try latchAndThrow(err)
         } catch {
-            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: nil)
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
         }
 
         if let blocked = Self.detectForbiddenOrChallenge(response, operation: .refreshToken) {
-            return try failWithTerminal(blocked)
+            return try latchAndThrow(blocked)
         }
         if response.statusCode == 401 {
-            return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: 401))
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: 401))
         }
         guard (200...299).contains(response.statusCode) else {
-            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode)
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode))
         }
 
         let obj = (try? JSONValue.parse(data: response.body))?.objectValue
         if let success = obj?["success"]?.boolValue, !success {
-            return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode))
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: response.statusCode))
         }
         if let serviceCode = Self.extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
-            if serviceCode == 401 {
-                return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: 401))
-            }
-            throw ExporterError.refreshFailed(operation: triggeringOperation.rawValue, status: serviceCode)
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: serviceCode))
         }
 
         let accessCandidates = Self.collectTokenCandidates(
@@ -187,16 +186,16 @@ public actor XYZAXIAccountClient {
             object: obj
         )
         guard let tokens = SessionTokens(access: accessCandidates, refresh: refreshCandidates) else {
-            return try failWithTerminal(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
+            return try latchAndThrow(.refreshFailed(operation: triggeringOperation.rawValue, status: nil))
         }
 
         let updated = tokens.credentials(deviceID: current.deviceId, clock: clock)
         do {
             try coordinator.commit(updated, replacing: current, generation: generation, claim: claim)
         } catch let err as ExporterError {
-            return try failWithTerminal(err)
+            return try latchAndThrow(err)
         } catch {
-            return try failWithTerminal(.credentialSaveFailed(status: -1))
+            return try latchAndThrow(.credentialSaveFailed(status: -1))
         }
 
         cachedSession = KeychainSessionCoordinator.Snapshot(generation: generation + 1, credentials: updated)
@@ -222,18 +221,18 @@ public actor XYZAXIAccountClient {
         guard let obj = parsed.objectValue else {
             throw ExporterError.invalidResponseShape(operation: operation.rawValue)
         }
-        if let serviceCode = Self.extractServiceCode(obj) {
-            if serviceCode == 403 {
-                return try failWithTerminal(.forbidden(operation: operation.rawValue, status: 403))
-            }
-            if serviceCode != 0 && serviceCode != 200 {
-                throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: serviceCode)
-            }
+        if let serviceCode = Self.extractServiceCode(obj), serviceCode != 0 && serviceCode != 200 {
+            throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: serviceCode)
         }
         if let success = obj["success"]?.boolValue, !success {
             throw ExporterError.serviceFailure(operation: operation.rawValue, serviceCode: response.statusCode)
         }
         return parsed
+    }
+
+    private func latchAndThrow<T>(_ error: ExporterError) throws -> T {
+        terminalAuthError = error
+        throw error
     }
 
     private func failWithTerminal<T>(_ error: ExporterError) throws -> T {
