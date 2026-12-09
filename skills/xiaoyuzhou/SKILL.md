@@ -1,9 +1,9 @@
 ---
 name: xiaoyuzhou
-description: Discover the xyz-axi interface for Xiaoyuzhou authentication, listening history, stats, playback queue, progress updates, and local transcripts.
+description: Discover the xyz-axi interface for Xiaoyuzhou authentication, inbox updates, recommendations, listening history, stats, playback queue, progress updates, and local transcripts.
 ---
 
-Use `xyz-axi` for Xiaoyuzhou authentication, account listening history, listening stats, playback queue, playback progress updates, local 1.0.0 history snapshots, and local transcripts.
+Use `xyz-axi` for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, playback progress updates, local 1.0.0 history snapshots, and local transcripts.
 Run `xyz-axi` with no arguments for a content-first summary when logged in (or `not_logged_in` guidance), `xyz-axi --help` for options, `xyz-axi --format json` for JSON,
 or `xyz-axi --version` for the version.
 Run `xyz-axi auth --help` for QR login (`auth login` in a local interactive terminal),
@@ -11,6 +11,11 @@ sanitized session verification (`auth status`), local credential removal
 (`auth logout`, `revocation: local_only`), and synthetic `auth login --offline`.
 Run `xyz-axi auth login --help`, `xyz-axi auth status --help`, or `xyz-axi auth logout --help`
 for subcommand details.
+Run `xyz-axi inbox --help` or `xyz-axi inbox list --help` for subscription inbox updates
+(`inbox list` with `--limit`, `--cursor`, `--fields`).
+Run `xyz-axi recommendations --help` or `xyz-axi recommendations list --help` for episode
+recommendations (`recommendations list --kind hot|trending|new|editor|for-you` with
+`--cursor`, `--max-pages` 1–8, and `--fields`).
 Run `xyz-axi history --help`, `xyz-axi history list --help`, `xyz-axi history recent --help`,
 or `xyz-axi history summary --help` for account listening history and `--input` 1.0.0 local snapshot options.
 Run `xyz-axi stats --help` for account listening statistics (`total_played_seconds`).

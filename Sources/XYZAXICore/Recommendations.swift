@@ -1,7 +1,8 @@
 import Foundation
+import XiaoyuzhouExporterCore
 
 enum Recommendations {
-    enum Kind: String, Decodable {
+    enum Kind: String, Decodable, CaseIterable {
         case hot, trending, new, editor, forYou = "for-you"
 
         var category: String? {
@@ -12,94 +13,485 @@ enum Recommendations {
             case .editor, .forYou: nil
             }
         }
+
+        var operation: XYZAXIOperation {
+            switch self {
+            case .hot, .trending, .new: return .topListGet
+            case .editor: return .editorPickList
+            case .forYou: return .discoveryFeedList
+            }
+        }
+
+        var supportsPagination: Bool {
+            category == nil
+        }
     }
 
     struct Episode: Decodable, Equatable {
         let eid: String
         let title: String
+        let pid: String?
+        let podcastTitle: String?
+        let pubDate: String?
+        let durationSeconds: Int?
+        let description: String?
+
+        init(
+            eid: String,
+            title: String,
+            pid: String? = nil,
+            podcastTitle: String? = nil,
+            pubDate: String? = nil,
+            durationSeconds: Int? = nil,
+            description: String? = nil
+        ) {
+            self.eid = eid
+            self.title = title
+            self.pid = pid
+            self.podcastTitle = podcastTitle
+            self.pubDate = pubDate
+            self.durationSeconds = durationSeconds
+            self.description = description
+        }
+
+        var summary: AXIEpisodeSummary {
+            AXIEpisodeSummary(
+                eid: eid,
+                pid: pid,
+                title: title,
+                podcastTitle: podcastTitle,
+                pubDate: pubDate,
+                durationSeconds: durationSeconds,
+                description: description
+            )
+        }
     }
+
     enum Failure: Error { case invalidResponse, categoryMismatch }
-    enum Stop: Equatable { case complete, cursorLoop, budget, unavailable }
+
+    enum Stop: Equatable {
+        case complete, cursorLoop, budget, unavailable
+
+        var apiValue: String {
+            switch self {
+            case .complete: return "complete"
+            case .cursorLoop: return "cursor_loop"
+            case .budget: return "budget"
+            case .unavailable: return "unavailable"
+            }
+        }
+    }
+
     struct Result {
         let episodes: [Episode]
         let stop: Stop
         let pages: Int
+        let nextCursor: JSONValue?
+
+        init(episodes: [Episode], stop: Stop, pages: Int, nextCursor: JSONValue? = nil) {
+            self.episodes = episodes
+            self.stop = stop
+            self.pages = pages
+            self.nextCursor = nextCursor
+        }
     }
 
-    private struct Envelope: Decodable {
-        let data: JSON
-        let loadMoreKey: JSON?
+    struct LiveResult {
+        let result: Result
+        let refreshed: Bool
     }
-    private enum JSON: Decodable, Equatable {
-        case object([String: JSON]), array([JSON]), string(String), number(Double), bool(Bool), null
-        init(from decoder: Decoder) throws {
-            let c = try decoder.singleValueContainer()
-            if c.decodeNil() { self = .null }
-            else if let v = try? c.decode(Bool.self) { self = .bool(v) }
-            else if let v = try? c.decode(String.self) { self = .string(v) }
-            else if let v = try? c.decode(Double.self) { self = .number(v) }
-            else if let v = try? c.decode([JSON].self) { self = .array(v) }
-            else { self = .object(try c.decode([String: JSON].self)) }
+
+    private struct ParsedPage {
+        let episodes: [Episode]
+        let loadMoreKey: JSONValue?
+        let isChart: Bool
+    }
+
+    private static func extractEpisode(from obj: [String: JSONValue]) -> Episode? {
+        guard let eid = obj["eid"]?.stringValue, !eid.isEmpty,
+              let title = obj["title"]?.stringValue
+        else {
+            return nil
         }
-        subscript(_ key: String) -> JSON? {
-            guard case .object(let value) = self else { return nil }
-            return value[key]
+        let podcastObj = obj["podcast"]?.objectValue
+        let pid = obj["pid"]?.stringValue ?? podcastObj?["pid"]?.stringValue
+        let podcastTitle = podcastObj?["title"]?.stringValue
+        let pubDate = obj["pubDate"]?.stringValue
+        let durationSeconds = obj["duration"]?.intValue.flatMap { $0 >= 0 ? $0 : nil }
+        let description = obj["description"]?.stringValue.map { String($0.prefix(1000)) }
+        return Episode(
+            eid: eid,
+            title: title,
+            pid: pid,
+            podcastTitle: podcastTitle,
+            pubDate: pubDate,
+            durationSeconds: durationSeconds,
+            description: description
+        )
+    }
+
+    private static func parsePage(_ kind: Kind, json: JSONValue) throws -> ParsedPage {
+        guard let root = json.objectValue, let data = root["data"] else {
+            throw Failure.invalidResponse
         }
-        var array: [JSON]? { if case .array(let a) = self { a } else { nil } }
-        var string: String? { if case .string(let s) = self { s } else { nil } }
-        var episode: Episode? {
-            guard let id = self["eid"]?.string, !id.isEmpty,
-                  let title = self["title"]?.string else { return nil }
-            return Episode(eid: id, title: title)
+        let rawCursor = root["loadMoreKey"]
+        let loadMoreKey: JSONValue? = (rawCursor == nil || rawCursor == .null) ? nil : rawCursor
+
+        if let category = kind.category {
+            guard let dataObj = data.objectValue,
+                  dataObj["category"]?.stringValue == category,
+                  dataObj["targetType"]?.stringValue == "EPISODE"
+            else {
+                throw Failure.categoryMismatch
+            }
+            guard let items = dataObj["items"]?.arrayValue else {
+                throw Failure.invalidResponse
+            }
+            let episodes = items.compactMap { $0.objectValue?["item"]?.objectValue.flatMap(extractEpisode) }
+            return ParsedPage(episodes: episodes, loadMoreKey: nil, isChart: true)
         }
+
+        guard let entries = data.arrayValue else {
+            throw Failure.invalidResponse
+        }
+        var episodes: [Episode] = []
+        switch kind {
+        case .editor:
+            for entry in entries {
+                guard let picks = entry.objectValue?["picks"]?.arrayValue else {
+                    throw Failure.invalidResponse
+                }
+                episodes += picks.compactMap { $0.objectValue?["episode"]?.objectValue.flatMap(extractEpisode) }
+            }
+        case .forYou:
+            for module in entries {
+                guard let moduleObj = module.objectValue else { continue }
+                switch moduleObj["type"]?.stringValue {
+                case "PRESET_CONTENT":
+                    let contents = moduleObj["data"]?.objectValue?["contents"]?.arrayValue ?? []
+                    episodes += contents.compactMap { $0.objectValue?["episode"]?.objectValue.flatMap(extractEpisode) }
+                case "DISCOVERY_COLLECTION":
+                    let targets = moduleObj["data"]?.arrayValue ?? []
+                    episodes += targets.compactMap { item in
+                        guard let itemObj = item.objectValue,
+                              itemObj["targetType"]?.stringValue == "EPISODE",
+                              let targetObj = itemObj["target"]?.objectValue
+                        else {
+                            return nil
+                        }
+                        return extractEpisode(from: targetObj)
+                    }
+                case "DISCOVERY_PICK":
+                    if let epObj = moduleObj["data"]?.objectValue?["episode"]?.objectValue,
+                       let ep = extractEpisode(from: epObj)
+                    {
+                        episodes.append(ep)
+                    }
+                default:
+                    break
+                }
+            }
+        case .hot, .trending, .new:
+            break
+        }
+        return ParsedPage(episodes: episodes, loadMoreKey: loadMoreKey, isChart: false)
     }
 
     static func evaluate(_ kind: Kind, pages: [Data], budget: Int = 8) throws -> Result {
         guard budget > 0 else { return Result(episodes: [], stop: .budget, pages: 0) }
         let pageBudget = min(budget, 8)
         var episodes: [Episode] = []
-        var seen: [JSON] = []
+        var seen: [JSONValue] = []
         for (index, bytes) in pages.prefix(pageBudget).enumerated() {
-            let page: Envelope
-            do { page = try JSONDecoder().decode(Envelope.self, from: bytes) }
+            let parsed: JSONValue
+            do { parsed = try JSONValue.parse(data: bytes) }
             catch { throw Failure.invalidResponse }
-            if let category = kind.category {
-                guard page.data["category"]?.string == category,
-                      page.data["targetType"]?.string == "EPISODE" else { throw Failure.categoryMismatch }
-                guard let items = page.data["items"]?.array else { throw Failure.invalidResponse }
-                episodes += items.compactMap { $0["item"]?.episode }
-                return Result(episodes: episodes, stop: .complete, pages: 1)
+            let page = try parsePage(kind, json: parsed)
+            episodes += page.episodes
+            if page.isChart {
+                return Result(episodes: episodes, stop: .complete, pages: 1, nextCursor: nil)
             }
-            guard let entries = page.data.array else { throw Failure.invalidResponse }
+            guard let cursor = page.loadMoreKey else {
+                return Result(episodes: episodes, stop: .complete, pages: index + 1, nextCursor: nil)
+            }
+            if seen.contains(cursor) {
+                return Result(episodes: episodes, stop: .cursorLoop, pages: index + 1, nextCursor: nil)
+            }
+            seen.append(cursor)
+            if index + 1 == pageBudget {
+                return Result(episodes: episodes, stop: .budget, pages: index + 1, nextCursor: cursor)
+            }
+        }
+        return Result(episodes: episodes, stop: .unavailable, pages: min(pages.count, pageBudget), nextCursor: nil)
+    }
+
+    static func fetchLive(
+        kind: Kind,
+        initialCursor: JSONValue?,
+        maxPages: Int,
+        client: XYZAXIAccountClient
+    ) async throws -> LiveResult {
+        let pageBudget = min(max(maxPages, 1), 8)
+        var episodes: [Episode] = []
+        var seen: [JSONValue] = initialCursor.map { [$0] } ?? []
+        var currentCursor = initialCursor
+        var anyRefreshed = false
+
+        for index in 0..<pageBudget {
+            let queryItems: [URLQueryItem]
+            let payload: JSONValue?
             switch kind {
+            case .hot, .trending, .new:
+                queryItems = [URLQueryItem(name: "category", value: kind.category!)]
+                payload = nil
             case .editor:
-                for entry in entries {
-                    guard let picks = entry["picks"]?.array else { throw Failure.invalidResponse }
-                    episodes += picks.compactMap { $0["episode"]?.episode }
+                queryItems = []
+                if let currentCursor {
+                    payload = .object(["loadMoreKey": currentCursor])
+                } else {
+                    payload = .object([:])
                 }
             case .forYou:
-                for module in entries {
-                    switch module["type"]?.string {
-                    case "PRESET_CONTENT":
-                        episodes += (module["data"]?["contents"]?.array ?? []).compactMap { $0["episode"]?.episode }
-                    case "DISCOVERY_COLLECTION":
-                        episodes += (module["data"]?.array ?? []).compactMap {
-                            $0["targetType"]?.string == "EPISODE" ? $0["target"]?.episode : nil
-                        }
-                    case "DISCOVERY_PICK":
-                        if let episode = module["data"]?["episode"]?.episode { episodes.append(episode) }
-                    default: break
-                    }
+                queryItems = []
+                if let currentCursor {
+                    payload = .object(["returnAll": .bool(false), "loadMoreKey": currentCursor])
+                } else {
+                    payload = .object(["returnAll": .bool(false)])
                 }
-            default: break
             }
-            guard let cursor = page.loadMoreKey, cursor != .null else {
-                return Result(episodes: episodes, stop: .complete, pages: index + 1)
+
+            let (json, refreshed) = try await client.performAuthenticatedRequest(
+                operation: kind.operation,
+                queryItems: queryItems,
+                jsonPayload: payload
+            )
+            anyRefreshed = anyRefreshed || refreshed
+
+            let page: ParsedPage
+            do {
+                page = try parsePage(kind, json: json)
+            } catch {
+                throw ExporterError.invalidResponseShape(operation: kind.operation.rawValue)
             }
-            if seen.contains(cursor) { return Result(episodes: episodes, stop: .cursorLoop, pages: index + 1) }
-            seen.append(cursor)
-            if index + 1 == pageBudget { return Result(episodes: episodes, stop: .budget, pages: index + 1) }
+
+            episodes += page.episodes
+            if page.isChart {
+                return LiveResult(
+                    result: Result(episodes: episodes, stop: .complete, pages: 1, nextCursor: nil),
+                    refreshed: anyRefreshed
+                )
+            }
+            guard let next = page.loadMoreKey else {
+                return LiveResult(
+                    result: Result(episodes: episodes, stop: .complete, pages: index + 1, nextCursor: nil),
+                    refreshed: anyRefreshed
+                )
+            }
+            if seen.contains(next) {
+                return LiveResult(
+                    result: Result(episodes: episodes, stop: .cursorLoop, pages: index + 1, nextCursor: nil),
+                    refreshed: anyRefreshed
+                )
+            }
+            seen.append(next)
+            if index + 1 == pageBudget {
+                return LiveResult(
+                    result: Result(episodes: episodes, stop: .budget, pages: index + 1, nextCursor: next),
+                    refreshed: anyRefreshed
+                )
+            }
+            currentCursor = next
         }
-        return Result(episodes: episodes, stop: .unavailable, pages: min(pages.count, pageBudget))
+
+        return LiveResult(
+            result: Result(episodes: episodes, stop: .budget, pages: pageBudget, nextCursor: currentCursor),
+            refreshed: anyRefreshed
+        )
+    }
+}
+
+enum RecommendationsCommands {
+    private static let commandHelp = "xyz-axi recommendations --help"
+
+    struct ListRequest {
+        let kind: Recommendations.Kind
+        let cursor: JSONValue?
+        let maxPages: Int
+        let fields: [String]
+    }
+
+    static func helpValue(subcommand: String?) -> Value {
+        let usage: String
+        let description: String
+        let options: [String]
+        let examples: [String]
+
+        switch subcommand {
+        case "list":
+            usage = "xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields f1,f2,...] [--format toon|json]"
+            description = "Fetch Xiaoyuzhou episode recommendations across charts, editor picks, and personalized discovery feed with cursor-loop and 8-page budget guardrails"
+            options = [
+                "--kind hot|trending|new|editor|for-you: required recommendation source",
+                "--cursor TOKEN: opaque pagination cursor returned as next_cursor (editor and for-you only)",
+                "--max-pages N: page budget from 1 to 8 (default 1; charts are always 1 page)",
+                "--fields LIST: comma-separated fields from eid,title,podcast_title,pub_date,duration_seconds,pid,description,rank (default eid,title,podcast_title,pub_date)",
+                "--format toon|json: select output format",
+            ]
+            examples = [
+                "xyz-axi recommendations list --kind hot",
+                "xyz-axi recommendations list --kind editor --max-pages 1",
+                "xyz-axi recommendations list --kind for-you --format json",
+            ]
+        default:
+            usage = "xyz-axi recommendations list --kind hot|trending|new|editor|for-you [options]"
+            description = "Inspect Xiaoyuzhou recommended episodes across top charts, editor picks, and personalized feed"
+            options = [
+                "list: fetch recommended episodes for a required --kind",
+                "--format toon|json: select output format",
+            ]
+            examples = [
+                "xyz-axi recommendations list --help",
+            ]
+        }
+
+        return .object([
+            ("usage", .string(usage)),
+            ("description", .string(description)),
+            ("options", .array(options.map(Value.string))),
+            ("examples", .array(examples.map(Value.string))),
+        ])
+    }
+
+    static func parseList(_ args: [String]) throws -> ListRequest {
+        guard args.count >= 2, args[0] == "recommendations" else {
+            throw ExporterError.invalidArguments("Invalid recommendations command")
+        }
+        guard args[1] == "list" else {
+            throw ExporterError.invalidArguments("Unknown recommendations subcommand")
+        }
+
+        var flags: [String: String] = [:]
+        var i = 2
+        while i < args.count {
+            let flag = args[i]
+            guard ["--kind", "--cursor", "--max-pages", "--fields"].contains(flag),
+                  flags[flag] == nil,
+                  i + 1 < args.count,
+                  !args[i + 1].isEmpty,
+                  !args[i + 1].hasPrefix("--")
+            else {
+                throw ExporterError.invalidArguments("Invalid option or missing value")
+            }
+            flags[flag] = args[i + 1]
+            i += 2
+        }
+
+        guard let rawKind = flags["--kind"], let kind = Recommendations.Kind(rawValue: rawKind) else {
+            throw ExporterError.invalidArguments("--kind requires hot, trending, new, editor, or for-you")
+        }
+
+        let cursor = try flags["--cursor"].map(CursorCodec.decode)
+        if cursor != nil && !kind.supportsPagination {
+            throw ExporterError.invalidArguments("--cursor is only supported for editor and for-you")
+        }
+
+        let maxPages: Int
+        if let rawPages = flags["--max-pages"] {
+            guard let parsedPages = Int(rawPages), (1...8).contains(parsedPages) else {
+                throw ExporterError.invalidArguments("--max-pages requires 1 to 8")
+            }
+            if !kind.supportsPagination && parsedPages > 1 {
+                throw ExporterError.invalidArguments("--max-pages > 1 is only supported for editor and for-you")
+            }
+            maxPages = parsedPages
+        } else {
+            maxPages = 1
+        }
+
+        let fields = try AXIEpisodeFields.parseFields(flags["--fields"], allowed: AXIEpisodeFields.recommendationsAllowed)
+        return ListRequest(kind: kind, cursor: cursor, maxPages: maxPages, fields: fields)
+    }
+
+    static func handleHelp(remaining: [String], format: Format) -> Result? {
+        AXICommandRunner.handleHelp(
+            remaining: remaining,
+            validSubcommands: ["list"],
+            commandHelp: commandHelp,
+            format: format,
+            helpValue: helpValue
+        )
+    }
+
+    static func run(
+        remaining: [String],
+        format: Format,
+        dependencies: AuthServiceDependencies
+    ) async -> Result {
+        if let helpResult = handleHelp(remaining: remaining, format: format) {
+            return helpResult
+        }
+        if remaining.count == 1 {
+            return AXICommandRunner.validationError("Missing recommendations subcommand", commandHelp: commandHelp, format: format)
+        }
+
+        let request: ListRequest
+        do {
+            request = try parseList(remaining)
+        } catch let err as ExporterError {
+            if case .invalidArguments(let msg) = err {
+                return AXICommandRunner.validationError(msg, commandHelp: commandHelp, format: format)
+            }
+            return AXICommandRunner.failureResult(err, commandHelp: commandHelp, format: format)
+        } catch {
+            return AXICommandRunner.validationError("Invalid recommendations arguments", commandHelp: commandHelp, format: format)
+        }
+
+        return await AXICommandRunner.withAuthenticatedClient(
+            dependencies: dependencies,
+            commandHelp: commandHelp,
+            format: format
+        ) { client in
+            let live = try await Recommendations.fetchLive(
+                kind: request.kind,
+                initialCursor: request.cursor,
+                maxPages: request.maxPages,
+                client: client
+            )
+            let value = buildOutput(live: live, request: request)
+            return Result(output: Renderer.render(value, format: format), exitCode: 0)
+        }
+    }
+
+    static func buildOutput(live: Recommendations.LiveResult, request: ListRequest) -> Value {
+        let result = live.result
+        let nextCursor: String? = result.stop == .budget ? CursorCodec.encode(result.nextCursor) : nil
+        let rows = result.episodes.enumerated().map { idx, ep in
+            AXIEpisodeFields.renderRow(fields: request.fields, episode: ep.summary, rank: idx + 1)
+        }
+
+        let helpHint: String
+        if result.stop == .cursorLoop {
+            helpHint = "Pagination stopped because the upstream cursor repeated; run `xyz-axi recommendations list --help`"
+        } else if rows.isEmpty && nextCursor == nil {
+            helpHint = "No recommendations returned for kind \(request.kind.rawValue); try another --kind or run `xyz-axi recommendations list --help`"
+        } else if nextCursor != nil {
+            helpHint = "Pass --cursor with next_cursor to fetch the next page, or --max-pages up to 8"
+        } else {
+            helpHint = "End of recommendations for kind \(request.kind.rawValue); run `xyz-axi recommendations list --help`"
+        }
+
+        return .object([
+            ("source", .string("recommendations")),
+            ("kind", .string(request.kind.rawValue)),
+            ("pages_fetched", .integer(result.pages)),
+            ("stop_reason", .string(result.stop.apiValue)),
+            ("returned", .integer(rows.count)),
+            ("empty", .bool(rows.isEmpty)),
+            ("has_more", .bool(nextCursor != nil)),
+            ("next_cursor", nextCursor.map(Value.string) ?? .null),
+            ("refreshed", .bool(live.refreshed)),
+            ("rows", .array(rows)),
+            ("help", .array([.string(helpHint)])),
+        ])
     }
 }

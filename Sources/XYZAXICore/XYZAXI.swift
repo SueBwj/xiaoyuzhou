@@ -252,10 +252,10 @@ public enum CLI {
         """
         ---
         name: xiaoyuzhou
-        description: Discover the xyz-axi interface for Xiaoyuzhou authentication, listening history, stats, playback queue, progress updates, and local transcripts.
+        description: Discover the xyz-axi interface for Xiaoyuzhou authentication, inbox updates, recommendations, listening history, stats, playback queue, progress updates, and local transcripts.
         ---
 
-        Use `xyz-axi` for Xiaoyuzhou authentication, account listening history, listening stats, playback queue, playback progress updates, local 1.0.0 history snapshots, and local transcripts.
+        Use `xyz-axi` for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, playback progress updates, local 1.0.0 history snapshots, and local transcripts.
         Run `xyz-axi` with no arguments for a content-first summary when logged in (or `not_logged_in` guidance), `xyz-axi \(helpOption.flags[1])` for options, `xyz-axi \(formatOption.flags[0]) json` for JSON,
         or `xyz-axi \(versionOption.flags[2])` for the version.
         Run `xyz-axi auth --help` for QR login (`auth login` in a local interactive terminal),
@@ -263,6 +263,11 @@ public enum CLI {
         (`auth logout`, `revocation: local_only`), and synthetic `auth login --offline`.
         Run `xyz-axi auth login --help`, `xyz-axi auth status --help`, or `xyz-axi auth logout --help`
         for subcommand details.
+        Run `xyz-axi inbox --help` or `xyz-axi inbox list --help` for subscription inbox updates
+        (`inbox list` with `--limit`, `--cursor`, `--fields`).
+        Run `xyz-axi recommendations --help` or `xyz-axi recommendations list --help` for episode
+        recommendations (`recommendations list --kind hot|trending|new|editor|for-you` with
+        `--cursor`, `--max-pages` 1–8, and `--fields`).
         Run `xyz-axi history --help`, `xyz-axi history list --help`, `xyz-axi history recent --help`,
         or `xyz-axi history summary --help` for account listening history and `--input` 1.0.0 local snapshot options.
         Run `xyz-axi stats --help` for account listening statistics (`total_played_seconds`).
@@ -340,6 +345,18 @@ public enum CLI {
                 dependencies: dependencies,
                 offlineLogin: offlineLogin
             )
+        case "inbox":
+            return await InboxCommands.run(
+                remaining: parsed.remaining,
+                format: parsed.format,
+                dependencies: dependencies
+            )
+        case "recommendations":
+            return await RecommendationsCommands.run(
+                remaining: parsed.remaining,
+                format: parsed.format,
+                dependencies: dependencies
+            )
         case "history":
             return await AccountHistoryCommands.run(
                 remaining: parsed.remaining,
@@ -388,6 +405,18 @@ public enum CLI {
                 return Result(output: Renderer.render(AuthCommands.helpValue(subcommand: sub), format: format), exitCode: 0)
             }
             return error("Auth command requires async execution")
+        }
+        if remaining.first == "inbox" {
+            if let helpResult = InboxCommands.handleHelp(remaining: remaining, format: format) {
+                return helpResult
+            }
+            return error("Inbox command requires async execution")
+        }
+        if remaining.first == "recommendations" {
+            if let helpResult = RecommendationsCommands.handleHelp(remaining: remaining, format: format) {
+                return helpResult
+            }
+            return error("Recommendations command requires async execution")
         }
         if remaining.first == "history" {
             if remaining.contains("--help") || remaining.contains("-h") {
@@ -454,8 +483,8 @@ public enum CLI {
             case _ where helpOption.flags.contains(action):
                 let value: Value = .object([
                     ("bin", .string("xyz-axi")), ("description", .string("Xiaoyuzhou AXI command interface")),
-                    ("usage", .string("xyz-axi [auth|history|stats|queue|progress|transcript ...] [--format toon|json] [-h|--help|-v|-V|--version]")),
-                    ("options", .array(options.map(\.help))), ("commands", .array([.string("no command: content-first home summary (or not_logged_in guidance)"), .string("auth login [--offline] | status | logout"), .string("history list|recent|summary [--input <file>]"), .string("stats [--fields ...]"), .string("queue list|add|remove [options]"), .string("progress set <eid> --seconds N"), .string("transcript view|search|export --input <file>")])), ("examples", .array(examples.map(Value.string)))
+                    ("usage", .string("xyz-axi [auth|inbox|recommendations|history|stats|queue|progress|transcript ...] [--format toon|json] [-h|--help|-v|-V|--version]")),
+                    ("options", .array(options.map(\.help))), ("commands", .array([.string("no command: content-first home summary (or not_logged_in guidance)"), .string("auth login [--offline] | status | logout"), .string("inbox list [--limit N] [--cursor TOKEN] [--fields ...]"), .string("recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields ...]"), .string("history list|recent|summary [--input <file>]"), .string("stats [--fields ...]"), .string("queue list|add|remove [options]"), .string("progress set <eid> --seconds N"), .string("transcript view|search|export --input <file>")])), ("examples", .array(examples.map(Value.string)))
                 ])
                 return Result(output: Renderer.render(value, format: format), exitCode: 0)
             default: return error("Unknown argument")
@@ -463,7 +492,7 @@ public enum CLI {
         }
         let value: Value = .object([
             ("bin", .string("xyz-axi")), ("description", .string("Xiaoyuzhou AXI command interface")),
-            ("capabilities", .array([.string("help"), .string("version"), .string("TOON"), .string("JSON"), .string("auth QR login/status/logout"), .string("local transcript"), .string("local history"), .string("synthetic offline login")])),
+            ("capabilities", .array([.string("help"), .string("version"), .string("TOON"), .string("JSON"), .string("auth QR login/status/logout"), .string("inbox"), .string("recommendations"), .string("local transcript"), .string("local history"), .string("synthetic offline login")])),
             ("network", .string("offline")), ("account", .string("not_checked")),
             ("help", .array([.string("Run `xyz-axi --help`")]))
         ])

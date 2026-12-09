@@ -73,7 +73,11 @@ public actor XYZAXIAccountClient {
 
         let bodyData: Data?
         if let payload {
-            bodyData = try JSONSerialization.data(withJSONObject: Self.jsonObject(from: .object(payload)), options: [])
+            let foundationObject = Self.jsonObject(from: .object(payload))
+            guard JSONSerialization.isValidJSONObject(foundationObject) else {
+                throw ExporterError.invalidArguments("Request payload contains invalid JSON values")
+            }
+            bodyData = try JSONSerialization.data(withJSONObject: foundationObject, options: [])
         } else {
             bodyData = nil
         }

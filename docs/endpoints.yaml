@@ -1,4 +1,4 @@
-# Capability ledger for xyz-axi (part cloud-writes).
+# Capability ledger for xyz-axi (history-stats-queue, inbox-recommendations, and cloud-writes).
 review_date: 2026-12-09
 live_public: not_run
 live_account_read: passed_xiao58
@@ -12,7 +12,7 @@ capabilities:
     evidence: reference_implementation
     status: enabled
     scope: web-api QR auth, local non-synchronizable Keychain, cross-process 401 refresh lock, and GET /v1/profile/get probe
-    live_verification: passed_xiao57
+    live_verification: passed
   account_history_stats_queue_read:
     evidence: reference_implementation
     status: enabled
@@ -23,7 +23,17 @@ capabilities:
     status: enabled
     scope: POST /v1/playlist/patch (idempotent queue add/remove with sha optimistic lock and read-back verification), POST /v1/playback-progress/update (with RFC 3339 Local-Time)
     live_verification: not_run
-  inbox_recommendations_episode_comments_transcript:
+  inbox_list:
+    evidence: reference_implementation
+    status: enabled
+    scope: POST /v2/inbox/list paginated subscription updates with opaque cursor and minimal fields
+    live_verification: not_run
+  recommendations_list:
+    evidence: reference_implementation
+    status: enabled
+    scope: GET /v1/top-list/get (3 pinned categories), POST /v1/editor-pick/list-history, and POST /v1/discovery-feed/list with cursor-loop and 8-page budget guards
+    live_verification: not_run
+  episode_comments_transcript:
     evidence: reference_implementation
     status: unsupported
     live_verification: not_run
