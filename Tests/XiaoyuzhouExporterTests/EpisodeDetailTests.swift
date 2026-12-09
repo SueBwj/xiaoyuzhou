@@ -51,7 +51,7 @@ struct EpisodeDetailTests {
         let raw = try response([
             "eid": "episode-1",
             "title": "\u{1B}[31m标题\u{1B}[0m\u{0007}",
-            "description": "简介&#x1b;[2J &amp; 笔记",
+            "description": "简介&#x1b;[2J&#X1B;[31m &amp; 笔记",
             "shownotes": "<p><strong>重点</strong></p><script>alert(1)</script><ul><li>第一条</li><li><a href=\"https://example.invalid/ref\">参考链接</a></li><li><a href=\"javascript:alert(2)\">忽略脚本</a></li></ul>",
             "duration": 3600,
             "pubDate": "2026-12-01T08:00:00.000Z",

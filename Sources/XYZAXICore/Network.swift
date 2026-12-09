@@ -1,7 +1,9 @@
+import Darwin
 import Foundation
 import XiaoyuzhouExporterCore
 
-/// Closed allowlist of HTTPS endpoints that `xyz-axi` may contact.
+/// Closed allowlist of Xiaoyuzhou API HTTPS endpoints that `xyz-axi` may contact
+/// (excluding uncredentialed transcript CDN downloads handled by `XYZAXITranscriptCDNClient`).
 public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case qrCreate = "auth.qr_create"
     case qrPoll = "auth.qr_poll"
@@ -616,26 +618,74 @@ public final class XYZAXITranscriptCDNClient: TranscriptCDNTransport, @unchecked
         }
     }
 
-    private static func isLocalOrPrivateHost(_ host: String) -> Bool {
-        if host == "localhost" || host == "::1" || host == "[::1]" || host == "0.0.0.0" {
+    private static func isLocalOrPrivateHost(_ rawHost: String) -> Bool {
+        var host = rawHost.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty, !host.contains("%") else {
             return true
         }
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+            guard !host.isEmpty else { return true }
+        }
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host == "local"
+            || host.hasSuffix(".local")
+            || host == "localhost.localdomain"
+            || host.hasSuffix(".localhost.localdomain")
+            || host.hasSuffix(".internal")
+        {
+            return true
+        }
+
+        var ipv4 = in_addr()
+        if host.withCString({ inet_aton($0, &ipv4) }) == 1 {
+            return isNonPublicIPv4(UInt32(bigEndian: ipv4.s_addr))
+        }
+
+        var ipv6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) {
+                return true
+            }
+            let isIPv4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF
+            let isIPv4Compat = bytes[0..<12].allSatisfy({ $0 == 0 })
+            let isNAT64WellKnown = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4..<12].allSatisfy({ $0 == 0 })
+            if isIPv4Mapped || isIPv4Compat || isNAT64WellKnown {
+                let v4 = (UInt32(bytes[12]) << 24)
+                    | (UInt32(bytes[13]) << 16)
+                    | (UInt32(bytes[14]) << 8)
+                    | UInt32(bytes[15])
+                return isNonPublicIPv4(v4)
+            }
+            if (bytes[0] & 0xFE) == 0xFC { return true }
+            if bytes[0] == 0xFE && ((bytes[1] & 0xC0) == 0x80 || (bytes[1] & 0xC0) == 0xC0) { return true }
+            if bytes[0] == 0xFF { return true }
             return false
         }
-        if octets[0] == 127 || octets[0] == 10 || octets[0] == 0 {
-            return true
-        }
-        if octets[0] == 169 && octets[1] == 254 {
-            return true
-        }
-        if octets[0] == 192 && octets[1] == 168 {
-            return true
-        }
-        if octets[0] == 172 && (16...31).contains(octets[1]) {
-            return true
-        }
+
+        return false
+    }
+
+    private static func isNonPublicIPv4(_ addr: UInt32) -> Bool {
+        if (addr & 0xFF00_0000) == 0x0000_0000 { return true } // 0.0.0.0/8
+        if (addr & 0xFF00_0000) == 0x0A00_0000 { return true } // 10.0.0.0/8
+        if (addr & 0xFFC0_0000) == 0x6440_0000 { return true } // 100.64.0.0/10 (CGNAT)
+        if (addr & 0xFF00_0000) == 0x7F00_0000 { return true } // 127.0.0.0/8 (loopback)
+        if (addr & 0xFFFF_0000) == 0xA9FE_0000 { return true } // 169.254.0.0/16 (link-local)
+        if (addr & 0xFFF0_0000) == 0xAC10_0000 { return true } // 172.16.0.0/12
+        if (addr & 0xFFFF_FF00) == 0xC000_0000 { return true } // 192.0.0.0/24
+        if (addr & 0xFFFF_FF00) == 0xC000_0200 { return true } // 192.0.2.0/24 (TEST-NET-1)
+        if (addr & 0xFFFF_0000) == 0xC0A8_0000 { return true } // 192.168.0.0/16
+        if (addr & 0xFFFE_0000) == 0xC612_0000 { return true } // 198.18.0.0/15
+        if (addr & 0xFFFF_FF00) == 0xC633_6400 { return true } // 198.51.100.0/24 (TEST-NET-2)
+        if (addr & 0xFFFF_FF00) == 0xCB00_7100 { return true } // 203.0.113.0/24 (TEST-NET-3)
+        if (addr & 0xE000_0000) == 0xE000_0000 { return true } // 224.0.0.0/4+ (multicast/reserved)
         return false
     }
 

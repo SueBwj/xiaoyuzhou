@@ -364,6 +364,8 @@ struct EpisodeAndRemoteTranscriptTests {
         #expect(page1["total_count"] as? Int == 2)
         #expect(page1["has_more"] as? Bool == true)
         let cursor = try #require(page1["next_cursor"] as? String)
+        let page1Help = try #require(page1["help"] as? [String])
+        #expect(page1Help.contains { $0.contains("--order time --cursor <next_cursor>") })
         let page1Rows = try #require(page1["comments"] as? [[String: Any]])
         #expect(page1Rows[0]["text"] as? String == "第一条主评论")
         #expect(page1Rows[0]["author_nickname"] as? String == "听友A")
@@ -503,9 +505,19 @@ struct EpisodeAndRemoteTranscriptTests {
         let cdnRequests = TranscriptCDNMockURLProtocol.recordedRequests()
         #expect(cdnRequests.count == 1)
         let loweredHeaders = Dictionary(uniqueKeysWithValues: cdnRequests[0].headers.map { ($0.key.lowercased(), $0.value) })
-        for forbidden in XYZAXITranscriptCDNClient.forbiddenHeaderNames {
+        let expectedForbiddenHeaders = [
+            "x-jike-access-token",
+            "x-jike-refresh-token",
+            "x-jike-device-id",
+            "x-jike-device-properties",
+            "authorization",
+            "cookie",
+            "local-time",
+        ]
+        for forbidden in expectedForbiddenHeaders {
             #expect(loweredHeaders[forbidden] == nil)
         }
+        #expect(Set(loweredHeaders.keys) == ["accept", "user-agent"])
 
         let searchRes = await CLI.runAsync(["transcript", "search", "clean", "--eid", "ep-tr-1", "--context", "1", "--format", "json"], dependencies: deps)
         #expect(searchRes.exitCode == 0)
@@ -587,7 +599,18 @@ struct EpisodeAndRemoteTranscriptTests {
             "https://user:pass@cdn.example.invalid/t.json",
             "https://cdn.example.invalid:8443/t.json",
             "https://127.0.0.1/t.json",
+            "https://127.1/t.json",
+            "https://0177.0.0.1/t.json",
+            "https://0x7f000001/t.json",
+            "https://100.64.0.1/t.json",
             "https://localhost/t.json",
+            "https://localhost./t.json",
+            "https://sub.localhost/t.json",
+            "https://printer.local/t.json",
+            "https://[::1]/t.json",
+            "https://[::ffff:127.0.0.1]/t.json",
+            "https://[fe80::1]/t.json",
+            "https://[fd00::1]/t.json",
             "https://169.254.169.254/latest/meta-data",
         ] {
             await #expect(throws: ExporterError.self) {

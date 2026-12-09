@@ -99,7 +99,7 @@ enum TextSanitizer {
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
 
-        if let regex = try? NSRegularExpression(pattern: "&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});") {
+        if let regex = try? NSRegularExpression(pattern: "&#([xX][0-9A-Fa-f]{1,6}|[0-9]{1,7});") {
             let ns = text as NSString
             let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
             for match in matches.reversed() {

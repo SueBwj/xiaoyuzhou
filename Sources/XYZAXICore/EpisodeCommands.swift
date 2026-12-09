@@ -356,7 +356,8 @@ enum EpisodeCommands {
             ("comments", .array(rows)),
         ]
         if nextCursor != nil {
-            fields.append(("help", .array([.string("Run `xyz-axi episode comments \(request.eid) --cursor <next_cursor>`")])))
+            let orderFlag = request.order == .hot ? "" : " --order \(request.order.rawValue)"
+            fields.append(("help", .array([.string("Run `xyz-axi episode comments \(request.eid)\(orderFlag) --cursor <next_cursor>`")])))
         }
         return .object(fields)
     }
