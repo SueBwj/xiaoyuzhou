@@ -25,20 +25,30 @@ enum EpisodeDetail {
     }
 
     static func parse(requestedID: String, response: Data) throws -> ParsedEpisode {
+        let trimmedRequest = try validatedRequestID(requestedID)
         let root: JSONValue
         do {
             root = try JSONValue.parse(data: response)
         } catch {
             throw Failure.invalidResponse
         }
-        return try parse(requestedID: requestedID, root: root)
+        return try parse(trimmedRequest: trimmedRequest, root: root)
     }
 
     static func parse(requestedID: String, root: JSONValue) throws -> ParsedEpisode {
+        let trimmedRequest = try validatedRequestID(requestedID)
+        return try parse(trimmedRequest: trimmedRequest, root: root)
+    }
+
+    private static func validatedRequestID(_ requestedID: String) throws -> String {
         let trimmedRequest = requestedID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRequest.isEmpty, XYZAXINetworkPolicy.isValidResourceID(trimmedRequest) else {
             throw Failure.invalidRequestID
         }
+        return trimmedRequest
+    }
+
+    private static func parse(trimmedRequest: String, root: JSONValue) throws -> ParsedEpisode {
         guard let rootObj = root.objectValue,
               let recordObj = rootObj["data"]?.objectValue else {
             throw Failure.invalidResponse
