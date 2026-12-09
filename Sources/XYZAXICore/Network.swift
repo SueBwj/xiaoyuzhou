@@ -8,12 +8,17 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case webGetMe = "auth.web_get_me"
     case refreshToken = "auth.refresh_token"
     case profileGet = "profile.get"
+    case historyList = "history.list"
+    case playbackProgressList = "playback_progress.list"
+    case userStatsGet = "user_stats.get"
+    case playlistPull = "playlist.pull"
+    case episodeGet = "episode.get"
 
     public var host: String {
         switch self {
         case .qrCreate, .qrPoll, .webGetMe:
             return "web-api.xiaoyuzhoufm.com"
-        case .refreshToken, .profileGet:
+        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .episodeGet:
             return "api.xiaoyuzhoufm.com"
         }
     }
@@ -25,15 +30,29 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         case .webGetMe: return "/web/user/get-me"
         case .refreshToken: return "/app_auth_tokens.refresh"
         case .profileGet: return "/v1/profile/get"
+        case .historyList: return "/v1/episode-played/list-history"
+        case .playbackProgressList: return "/v1/playback-progress/list"
+        case .userStatsGet: return "/v1/user-stats/get"
+        case .playlistPull: return "/v1/playlist/pull"
+        case .episodeGet: return "/v1/episode/get"
         }
     }
 
     public var method: String {
         switch self {
-        case .qrCreate, .qrPoll, .refreshToken:
+        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull:
             return "POST"
-        case .webGetMe, .profileGet:
+        case .webGetMe, .profileGet, .userStatsGet, .episodeGet:
             return "GET"
+        }
+    }
+
+    public var allowedQueryParameters: [String] {
+        switch self {
+        case .userStatsGet: return ["uid"]
+        case .episodeGet: return ["eid"]
+        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull:
+            return []
         }
     }
 
@@ -45,9 +64,25 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         return components.url!
     }
 
+    public func url(queryItems: [URLQueryItem]) throws -> URL {
+        guard !queryItems.isEmpty || !allowedQueryParameters.isEmpty else {
+            return url
+        }
+        try XYZAXINetworkPolicy.validateQueryItems(queryItems, operation: self)
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        guard let built = components.url else {
+            throw ExporterError.disallowedRequest(operation: rawValue, reason: "invalid_query_url")
+        }
+        return built
+    }
+
     public var isAppAuthenticatedOperation: Bool {
         switch self {
-        case .profileGet:
+        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .episodeGet:
             return true
         case .qrCreate, .qrPoll, .webGetMe, .refreshToken:
             return false
@@ -58,13 +93,47 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
 public protocol XYZAXITransport: Sendable {
     func send(
         operation: XYZAXIOperation,
+        queryItems: [URLQueryItem],
         headers: [String: String],
         body: Data?
     ) async throws -> HTTPResponseData
 }
 
+public extension XYZAXITransport {
+    func send(
+        operation: XYZAXIOperation,
+        headers: [String: String],
+        body: Data?
+    ) async throws -> HTTPResponseData {
+        try await send(operation: operation, queryItems: [], headers: headers, body: body)
+    }
+}
+
 /// Validates every outbound URLRequest against the closed `xyz-axi` allowlist.
 public enum XYZAXINetworkPolicy {
+    public static func validateQueryItems(_ items: [URLQueryItem], operation: XYZAXIOperation) throws {
+        let required = operation.allowedQueryParameters
+        if required.isEmpty {
+            guard items.isEmpty else {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_or_fragment_forbidden")
+            }
+            return
+        }
+        guard items.count == required.count else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
+        }
+        var seen: Set<String> = []
+        for item in items {
+            guard required.contains(item.name),
+                  seen.insert(item.name).inserted,
+                  let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty
+            else {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
+            }
+        }
+    }
+
     public static func validate(request: URLRequest, operation: XYZAXIOperation) throws {
         guard let url = request.url else {
             throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "missing_url")
@@ -81,8 +150,21 @@ public enum XYZAXINetworkPolicy {
         guard url.host?.lowercased() == operation.host else {
             throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "disallowed_host")
         }
-        guard url.query == nil && url.fragment == nil else {
+        guard url.fragment == nil else {
             throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_or_fragment_forbidden")
+        }
+        if operation.allowedQueryParameters.isEmpty {
+            guard url.query == nil else {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_or_fragment_forbidden")
+            }
+        } else {
+            guard url.query != nil,
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let items = components.queryItems
+            else {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
+            }
+            try validateQueryItems(items, operation: operation)
         }
         guard url.path == operation.path else {
             throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "disallowed_path")
@@ -98,7 +180,6 @@ public enum XYZAXINetworkPolicy {
               url.user == nil,
               url.password == nil,
               url.port == nil,
-              url.query == nil,
               url.fragment == nil
         else {
             throw ExporterError.disallowedRequest(operation: "unknown", reason: "invalid_url_components")
@@ -108,6 +189,9 @@ public enum XYZAXINetworkPolicy {
         let upperMethod = method.uppercased()
         for candidate in XYZAXIOperation.allCases {
             if candidate.host == host && candidate.path == path && candidate.method == upperMethod {
+                var req = URLRequest(url: url)
+                req.httpMethod = upperMethod
+                try validate(request: req, operation: candidate)
                 return candidate
             }
         }
@@ -190,10 +274,12 @@ public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendab
 
     public func send(
         operation: XYZAXIOperation,
+        queryItems: [URLQueryItem],
         headers: [String: String],
         body: Data?
     ) async throws -> HTTPResponseData {
-        var request = URLRequest(url: operation.url)
+        let targetURL = try operation.url(queryItems: queryItems)
+        var request = URLRequest(url: targetURL)
         request.httpMethod = operation.method
         request.httpShouldHandleCookies = false
         for (key, value) in headers {

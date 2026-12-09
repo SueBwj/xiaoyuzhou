@@ -174,7 +174,7 @@ struct XYZAXIAuthTests {
         try await body(dir)
     }
 
-    @Test("Allowlist permits only pinned auth/profile endpoints and transport blocks proxies, cookies, and redirects")
+    @Test("Allowlist permits only pinned auth/profile/content endpoints and transport blocks proxies, cookies, and redirects")
     func networkPolicyAndTransportHardening() async throws {
         let pinned: [(op: XYZAXIOperation, url: String, method: String)] = [
             (.qrCreate, "https://web-api.xiaoyuzhoufm.com/v1/auth/qrcode/create", "POST"),
@@ -182,6 +182,11 @@ struct XYZAXIAuthTests {
             (.webGetMe, "https://web-api.xiaoyuzhoufm.com/web/user/get-me", "GET"),
             (.refreshToken, "https://api.xiaoyuzhoufm.com/app_auth_tokens.refresh", "POST"),
             (.profileGet, "https://api.xiaoyuzhoufm.com/v1/profile/get", "GET"),
+            (.historyList, "https://api.xiaoyuzhoufm.com/v1/episode-played/list-history", "POST"),
+            (.playbackProgressList, "https://api.xiaoyuzhoufm.com/v1/playback-progress/list", "POST"),
+            (.userStatsGet, "https://api.xiaoyuzhoufm.com/v1/user-stats/get?uid=u1", "GET"),
+            (.playlistPull, "https://api.xiaoyuzhoufm.com/v1/playlist/pull", "POST"),
+            (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get?eid=e1", "GET"),
         ]
         #expect(pinned.count == XYZAXIOperation.allCases.count)
         for entry in pinned {
@@ -200,6 +205,13 @@ struct XYZAXIAuthTests {
             (.refreshToken, "http://api.xiaoyuzhoufm.com/app_auth_tokens.refresh", "POST"),
             (.profileGet, "https://api.xiaoyuzhoufm.com:443/v1/profile/get", "GET"),
             (.profileGet, "https://user:pass@api.xiaoyuzhoufm.com/v1/profile/get", "GET"),
+            (.userStatsGet, "https://api.xiaoyuzhoufm.com/v1/user-stats/get", "GET"),
+            (.userStatsGet, "https://api.xiaoyuzhoufm.com/v1/user-stats/get?uid=", "GET"),
+            (.userStatsGet, "https://api.xiaoyuzhoufm.com/v1/user-stats/get?uid=u1&extra=1", "GET"),
+            (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get", "GET"),
+            (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get?eid=%20", "GET"),
+            (.historyList, "https://api.xiaoyuzhoufm.com/v1/episode-played/list-history?limit=10", "POST"),
+            (.playlistPull, "https://api.xiaoyuzhoufm.com/v1/playlist/pull?x=1", "POST"),
         ]
         for (op, rawURL, method) in mismatchedValidation {
             var badReq = URLRequest(url: try #require(URL(string: rawURL)))

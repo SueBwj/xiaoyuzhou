@@ -296,7 +296,7 @@ enum AuthCommands {
         }
     }
 
-    private static func makeCoordinator(dependencies: AuthServiceDependencies) throws -> KeychainSessionCoordinator {
+    static func makeCoordinator(dependencies: AuthServiceDependencies) throws -> KeychainSessionCoordinator {
         let service = try KeychainConfiguration.resolveService(environment: dependencies.environment)
         let dir = dependencies.coordinationDirectory
             ?? KeychainConfiguration.defaultCoordinationDirectory(
@@ -312,7 +312,7 @@ enum AuthCommands {
         )
     }
 
-    private static func isConfirmedUnauthenticated(_ error: ExporterError) -> Bool {
+    static func isConfirmedUnauthenticated(_ error: ExporterError) -> Bool {
         switch error {
         case .notLoggedIn, .authExpired, .refreshFailed, .forbidden:
             return true

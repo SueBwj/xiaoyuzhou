@@ -1,6 +1,6 @@
 # xiaoyuzhou
 
-`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, local history snapshots, and local transcripts.
+`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, account listening history, listening stats, playback queue, local 1.0.0 history snapshots, and local transcripts.
 
 ## Build & Test
 
@@ -25,7 +25,7 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an operational, auth, input/output, or incomplete history coverage failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success (including paginated account `history list` with `has_more: true` and bounded account `history summary`), 1 for an operational, auth, input/output, partial account `progress_coverage`, invalid `stats` duration, or partial/unknown local `--input` history coverage failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON.
 
 ### Authentication
 
@@ -37,7 +37,21 @@ The default structured output is TOON 4.4.0; `--format json` selects equivalent 
 
 `xyz-axi auth login --offline [--format toon|json]` establishes a synthetic session in private temporary storage, then removes it before returning. Success describes only that invocation; ordinary commands cannot reuse the synthetic session.
 
-### Local history
+### Content-first home
+
+Running `xyz-axi` (or `xyz-axi --format json`) without a subcommand checks local Keychain state:
+- When not logged in, it makes zero network requests and reports `status: not_logged_in` with next-step help.
+- When logged in, it fetches a lightweight content-first summary (`total_played_seconds`, `total_played_formatted`, `queue_count`, and up to 3 `recent_history` rows) with 401 single-refresh recovery and contextual `help`.
+
+### History, stats, and playback queue
+
+- `xyz-axi history list [--limit N] [--cursor TOKEN] [--fields ...]` reads account listening history (`POST /v1/episode-played/list-history`) and playback progress (`POST /v1/playback-progress/list`, batched at `<= 20` episodes per request), defaulting to 4 fields (`eid`, `title`, `podcast_title`, `progress_seconds`). Passing `--input <file>` preserves full 1.0.0 local snapshot compatibility.
+- `xyz-axi history recent [--fields ...]` reads the most recent account history entry and its saved progress (or the first row of `--input <file>`).
+- `xyz-axi history summary [--max-pages N]` summarizes distinct episodes, podcasts, duplicates, and coverage across up to `max-pages` (default 2, range 1–20) account pages, or summarizes `--input <file>`.
+- `xyz-axi stats [--fields ...]` fetches `GET /v1/profile/get` and `GET /v1/user-stats/get?uid=...`, reporting `total_played_seconds`, `total_played_formatted`, and `total_played_status` (strictly distinguishing `0` from `missing`, `explicit_null`, and `invalid_value`, without exposing raw `uid`).
+- `xyz-axi queue list [--limit N] [--fields ...]` reads `POST /v1/playlist/pull`, resolves `GET /v1/episode/get?eid=...` and `<= 20`-per-batch `/v1/playback-progress/list`, and computes `remaining_seconds` only when both `duration` and `progress` are present and valid (never coercing unknown values to zero).
+
+### Local history snapshots (`--input`)
 
 `xyz-axi history list --input export.json` reads an existing 1.0.0 export without changing it. It retains file order and duplicates, and shows matching saved progress without treating unknown values as zero. The result identifies the local snapshot, file row count, display truncation, and history-source coverage; the file count is not an account total. Partial or unknown history coverage returns available rows and exits 1. `--limit` defaults to 20 and accepts 1–100; `--fields` selects comma-separated `eid`, `title`, `podcast_title`, `progress_seconds`, and `progress_status`. Input must be a regular file, with no symbolic links in its path, at most 10 MiB. No network lookup or account access occurs.
 

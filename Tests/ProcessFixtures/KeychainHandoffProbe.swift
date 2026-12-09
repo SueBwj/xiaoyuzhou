@@ -112,7 +112,13 @@ private actor ProbeTransport: XYZAXITransport {
         self.mode = mode
     }
 
-    func send(operation: XYZAXIOperation, headers: [String: String], body: Data?) async throws -> HTTPResponseData {
+    func send(
+        operation: XYZAXIOperation,
+        queryItems: [URLQueryItem],
+        headers: [String: String],
+        body: Data?
+    ) async throws -> HTTPResponseData {
+        try XYZAXINetworkPolicy.validateQueryItems(queryItems, operation: operation)
         switch operation {
         case .qrCreate:
             let bytes = try JSONSerialization.data(withJSONObject: ["id": "probe-qr-1", "url": "https://h5.xiaoyuzhoufm.com/oauth?qrcode_id=probe-qr-1"])
@@ -164,6 +170,8 @@ private actor ProbeTransport: XYZAXITransport {
             }
             let bytes = try JSONSerialization.data(withJSONObject: ["code": 401])
             return HTTPResponseData(statusCode: 401, headers: [:], body: bytes)
+        default:
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "unexpected_probe_operation")
         }
     }
 }
