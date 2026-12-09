@@ -121,20 +121,6 @@ public protocol XYZAXITransport: Sendable {
 public extension XYZAXITransport {
     func send(
         operation: XYZAXIOperation,
-        queryItems: [URLQueryItem],
-        headers: [String: String],
-        body: Data?
-    ) async throws -> HTTPResponseData {
-        guard queryItems.isEmpty else {
-            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_not_supported_by_transport")
-        }
-        return try await send(operation: operation, headers: headers, body: body)
-    }
-}
-
-public extension XYZAXITransport {
-    func send(
-        operation: XYZAXIOperation,
         headers: [String: String],
         body: Data?
     ) async throws -> HTTPResponseData {
