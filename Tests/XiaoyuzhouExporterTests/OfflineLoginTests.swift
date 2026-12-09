@@ -73,7 +73,7 @@ struct OfflineLoginTests {
         let marker = "unique-synthetic-secret-marker"
         func safe(_ output: String) -> Bool { !output.contains(marker) }
         if safe(marker) { Issue.record("Privacy scanner accepted a leaked marker") }
-        for arguments in [["auth", "login"], ["auth", "login", "--offline", "--offline"],
+        for arguments in [["auth", "login", "--unknown"], ["auth", "login", "--offline", "--offline"],
                           ["auth", "login", "--offline", marker], ["auth", "login", "--offline", "--format", "xml"]] {
             let result = await CLI.runAsync(arguments, offlineLogin: { Issue.record("Invalid arguments dispatched login") })
             #expect(result.exitCode == 2)

@@ -1,6 +1,6 @@
 # xiaoyuzhou
 
-`xyz-axi` is an offline macOS command-line interface for explicitly supplied Xiaoyuzhou history snapshots and transcripts. It also offers a synthetic offline login demonstration; it does not access an account, Keychain, or the network.
+`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, local history snapshots, and local transcripts.
 
 ## Build & Test
 
@@ -9,7 +9,7 @@ swift build
 swift test
 ```
 
-## Offline AXI interface
+## AXI interface
 
 The package targets macOS 14 or later.
 
@@ -25,11 +25,17 @@ xyz-axi --format json
 xyz-axi --version
 ```
 
-The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an input or output failure or incomplete history coverage, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON. No real login or network data-reading commands are available in this interface.
+The default structured output is TOON 4.4.0; `--format json` selects equivalent JSON. Help and validation errors use the same format. Version flags `-v`, `-V`, and `--version` print only the version. Exit codes are 0 for success, 1 for an operational, auth, input/output, or incomplete history coverage failure, and 2 for invalid arguments. If `--format` is missing, invalid, or repeated, errors use TOON.
 
-### Synthetic offline login
+### Authentication
 
-`xyz-axi auth login --offline [--format toon|json]` establishes a synthetic session in private temporary storage, then removes it before returning. Success describes only this invocation; ordinary commands cannot reuse the session. It never accepts credentials or contacts a service. Missing `--offline` and other invalid arguments are rejected before storage is created.
+`xyz-axi auth login` signs in via the Xiaoyuzhou official app QR flow (`web-api.xiaoyuzhoufm.com` + `api.xiaoyuzhoufm.com/v1/profile/get` identity cross-check) in a local interactive terminal (`TTY_REQUIRED` and exit 1 otherwise). Credentials are saved exclusively in a dedicated non-synchronizable macOS Keychain item (`kSecAttrSynchronizable = false`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) paired with a cross-process generation and 401 single-refresh lock. Set `XYZ_AXI_KEYCHAIN_SERVICE` to isolate test Keychain items from the default service. Credentials, phone numbers, codes, and tokens are never accepted via CLI arguments or echoed in output.
+
+`xyz-axi auth status` checks local Keychain state and, when credentials exist, performs a sanitized minimal read-only probe (`GET /v1/profile/get`) with single-refresh recovery on 401 and immediate circuit-breaking on terminal auth errors (`403`, challenge/slider, or expired refresh).
+
+`xyz-axi auth logout` deletes the local Keychain item and advances the cross-process session tombstone, reporting `revocation: local_only` (no server-side revocation endpoint exists).
+
+`xyz-axi auth login --offline [--format toon|json]` establishes a synthetic session in private temporary storage, then removes it before returning. Success describes only that invocation; ordinary commands cannot reuse the synthetic session.
 
 ### Local history
 

@@ -1,50 +1,67 @@
 import Foundation
 
 // This is an injected result contract, not a description of any HTTP endpoint or payload format.
-protocol QRLoginTransport: Sendable {
+public protocol QRLoginTransport: Sendable {
     func create() async throws -> QRLogin.Ticket
     func poll(sessionID: String) async throws -> QRLogin.Reply
     func webIdentity(accessToken: String) async throws -> String
     func listenerIdentity(accessToken: String) async throws -> String
 }
 
-protocol QRLoginPresentation: Sendable {
+public protocol QRLoginPresentation: Sendable {
     func show(payload: Data) throws
     func clear()
     func confirmReplacement() async -> Bool
 }
 
-struct QRSessionSnapshot: Sendable {
-    let revision: String
-    let credentials: StoredCredentials?
+public struct QRSessionSnapshot: Sendable {
+    public let revision: String
+    public let credentials: StoredCredentials?
+
+    public init(revision: String, credentials: StoredCredentials?) {
+        self.revision = revision
+        self.credentials = credentials
+    }
 }
 
 // Revisions must change on every replacement and logout, including when both snapshots are empty.
-protocol QRConditionalCredentialStore: Sendable {
+public protocol QRConditionalCredentialStore: Sendable {
     func snapshot() throws -> QRSessionSnapshot
     func commit(_ credentials: StoredCredentials, ifRevisionIs revision: String) throws -> Bool
 }
 
-actor QRLogin {
-    struct Ticket: Sendable {
-        let sessionID: String
-        let payload: Data
-        let expiresIn: Duration
-        let minimumPollInterval: Duration
+public actor QRLogin {
+    public struct Ticket: Sendable {
+        public let sessionID: String
+        public let payload: Data
+        public let expiresIn: Duration
+        public let minimumPollInterval: Duration
+
+        public init(sessionID: String, payload: Data, expiresIn: Duration, minimumPollInterval: Duration) {
+            self.sessionID = sessionID
+            self.payload = payload
+            self.expiresIn = expiresIn
+            self.minimumPollInterval = minimumPollInterval
+        }
     }
 
-    struct Reply: Sendable {
-        let sessionID: String
-        let state: State
+    public struct Reply: Sendable {
+        public let sessionID: String
+        public let state: State
+
+        public init(sessionID: String, state: State) {
+            self.sessionID = sessionID
+            self.state = state
+        }
     }
 
-    enum State: Sendable {
-        case waiting, scanned, used, expired, rateLimited, challenge, unknown
+    public enum State: Sendable {
+        case waiting, scanned, used, expired, cancelled, rateLimited, challenge, unknown
         case confirmed(access: [String], refresh: [String], deviceID: String)
     }
 
-    enum Failure: String, Error {
-        case busy, expired, invalidTicket, stale, unexpectedState, invalidSession
+    public enum Failure: String, Error {
+        case busy, expired, cancelled, invalidTicket, stale, unexpectedState, invalidSession
         case used, rateLimited, challenge, identityMismatch, replacementDeclined, credentialsChanged
     }
 
@@ -54,7 +71,7 @@ actor QRLogin {
     private let wallClock: @Sendable () -> Date
     private var active: UUID?
 
-    init(
+    public init(
         transport: QRLoginTransport,
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
@@ -66,8 +83,8 @@ actor QRLogin {
         self.wallClock = wallClock
     }
 
-    func run(store: CredentialStore, presentation: QRLoginPresentation,
-             conditionalStore: (any QRConditionalCredentialStore)? = nil) async throws {
+    public func run(store: CredentialStore, presentation: QRLoginPresentation,
+                    conditionalStore: (any QRConditionalCredentialStore)? = nil) async throws {
         guard active == nil else { throw Failure.busy }
         try Task.checkCancellation()
         let generation = UUID()
@@ -107,6 +124,7 @@ actor QRLogin {
                 continue
             case .used: throw Failure.used
             case .expired: throw Failure.expired
+            case .cancelled: throw Failure.cancelled
             case .rateLimited: throw Failure.rateLimited
             case .challenge: throw Failure.challenge
             case .unknown: throw Failure.unexpectedState

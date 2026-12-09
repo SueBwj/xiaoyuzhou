@@ -1,0 +1,251 @@
+import Foundation
+import XiaoyuzhouExporterCore
+
+/// Closed allowlist of HTTPS endpoints that `xyz-axi` may contact in this stage.
+public enum XYZAXIOperation: String, CaseIterable, Sendable {
+    case qrCreate = "auth.qr_create"
+    case qrPoll = "auth.qr_poll"
+    case webGetMe = "auth.web_get_me"
+    case refreshToken = "auth.refresh_token"
+    case profileGet = "profile.get"
+
+    public var host: String {
+        switch self {
+        case .qrCreate, .qrPoll, .webGetMe:
+            return "web-api.xiaoyuzhoufm.com"
+        case .refreshToken, .profileGet:
+            return "api.xiaoyuzhoufm.com"
+        }
+    }
+
+    public var path: String {
+        switch self {
+        case .qrCreate: return "/v1/auth/qrcode/create"
+        case .qrPoll: return "/v1/auth/qrcode/login"
+        case .webGetMe: return "/web/user/get-me"
+        case .refreshToken: return "/app_auth_tokens.refresh"
+        case .profileGet: return "/v1/profile/get"
+        }
+    }
+
+    public var method: String {
+        switch self {
+        case .qrCreate, .qrPoll, .refreshToken:
+            return "POST"
+        case .webGetMe, .profileGet:
+            return "GET"
+        }
+    }
+
+    public var url: URL {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.path = path
+        return components.url!
+    }
+
+    public var isAppAuthenticatedOperation: Bool {
+        switch self {
+        case .profileGet:
+            return true
+        case .qrCreate, .qrPoll, .webGetMe, .refreshToken:
+            return false
+        }
+    }
+}
+
+public protocol XYZAXITransport: Sendable {
+    func send(
+        operation: XYZAXIOperation,
+        headers: [String: String],
+        body: Data?
+    ) async throws -> HTTPResponseData
+}
+
+/// Validates every outbound URLRequest against the closed `xyz-axi` allowlist.
+public enum XYZAXINetworkPolicy {
+    public static func validate(request: URLRequest, operation: XYZAXIOperation) throws {
+        guard let url = request.url else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "missing_url")
+        }
+        guard url.scheme?.lowercased() == "https" else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "non_https_scheme")
+        }
+        guard url.user == nil && url.password == nil else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "userinfo_forbidden")
+        }
+        guard url.port == nil else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "explicit_port_forbidden")
+        }
+        guard url.host?.lowercased() == operation.host else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "disallowed_host")
+        }
+        guard url.query == nil && url.fragment == nil else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_or_fragment_forbidden")
+        }
+        guard url.path == operation.path else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "disallowed_path")
+        }
+        let method = (request.httpMethod ?? "").uppercased()
+        guard method == operation.method else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "disallowed_method")
+        }
+    }
+
+    public static func resolveOperation(url: URL, method: String) throws -> XYZAXIOperation {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              url.query == nil,
+              url.fragment == nil
+        else {
+            throw ExporterError.disallowedRequest(operation: "unknown", reason: "invalid_url_components")
+        }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path
+        let upperMethod = method.uppercased()
+        for candidate in XYZAXIOperation.allCases {
+            if candidate.host == host && candidate.path == path && candidate.method == upperMethod {
+                return candidate
+            }
+        }
+        throw ExporterError.disallowedRequest(operation: path, reason: "endpoint_not_allowlisted")
+    }
+}
+
+private final class AXIRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var redirectedTaskIDs: Set<Int> = []
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        lock.lock()
+        redirectedTaskIDs.insert(task.taskIdentifier)
+        lock.unlock()
+        completionHandler(nil)
+    }
+
+    func consumeRedirectBlocked(taskIdentifier: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return redirectedTaskIDs.remove(taskIdentifier) != nil
+    }
+}
+
+private final class AXITaskIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: Int = -1
+
+    func set(_ value: Int) {
+        lock.lock()
+        id = value
+        lock.unlock()
+    }
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return id
+    }
+}
+
+/// Ephemeral URLSession transport enforcing proxy disabling, cookie disabling,
+/// redirect blocking, and strict endpoint allowlisting.
+public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendable {
+    private let session: URLSession
+    private let delegate: AXIRedirectBlockingDelegate
+    public let configuration: URLSessionConfiguration
+
+    public init(
+        timeoutSeconds: TimeInterval = 20.0,
+        protocolClasses: [AnyClass]? = nil
+    ) {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = timeoutSeconds
+        config.timeoutIntervalForResource = timeoutSeconds
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
+        let delegate = AXIRedirectBlockingDelegate()
+        self.delegate = delegate
+        self.configuration = config
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    public func send(
+        operation: XYZAXIOperation,
+        headers: [String: String],
+        body: Data?
+    ) async throws -> HTTPResponseData {
+        var request = URLRequest(url: operation.url)
+        request.httpMethod = operation.method
+        request.httpShouldHandleCookies = false
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = body
+
+        try XYZAXINetworkPolicy.validate(request: request, operation: operation)
+
+        let taskIDBox = AXITaskIDBox()
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await withCheckedThrowingContinuation { continuation in
+                let dataTask = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let response, let data else {
+                        continuation.resume(throwing: ExporterError.invalidResponseShape(operation: operation.rawValue))
+                        return
+                    }
+                    continuation.resume(returning: (data, response))
+                }
+                taskIDBox.set(dataTask.taskIdentifier)
+                dataTask.resume()
+            }
+        } catch let err as ExporterError {
+            throw err
+        } catch {
+            if delegate.consumeRedirectBlocked(taskIdentifier: taskIDBox.get()) {
+                throw ExporterError.redirectRejected(operation: operation.rawValue, status: 302)
+            }
+            let nsErr = error as NSError
+            throw ExporterError.transportFailure(
+                operation: operation.rawValue,
+                detail: "\(nsErr.domain):\(nsErr.code)"
+            )
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw ExporterError.invalidResponseShape(operation: operation.rawValue)
+        }
+        if delegate.consumeRedirectBlocked(taskIdentifier: taskIDBox.get()) || (300...399).contains(http.statusCode) {
+            throw ExporterError.redirectRejected(operation: operation.rawValue, status: http.statusCode)
+        }
+        var headerMap: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            if let keyString = key as? String, let valueString = value as? String {
+                headerMap[keyString] = valueString
+            }
+        }
+        return HTTPResponseData(statusCode: http.statusCode, headers: headerMap, body: data)
+    }
+}
