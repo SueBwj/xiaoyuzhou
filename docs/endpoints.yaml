@@ -1,4 +1,4 @@
-# Capability ledger for xyz-axi (history-stats-queue, inbox-recommendations, and cloud-writes).
+# Capability ledger for xyz-axi (all planned read/write stages enabled).
 review_date: 2026-12-09
 live_public: not_run
 live_account_read: partial
@@ -33,9 +33,10 @@ capabilities:
     status: enabled
     scope: GET /v1/top-list/get (3 pinned categories), POST /v1/editor-pick/list-history, and POST /v1/discovery-feed/list with cursor-loop and 8-page budget guards
     live_verification: not_run
-  episode_comments_transcript:
+  episode_view_comments_remote_transcript:
     evidence: reference_implementation
-    status: unsupported
+    status: enabled
+    scope: GET /v1/episode/get, POST /v1/comment/list-primary (read-only), POST /v1/episode-transcript/get + uncredentialed 10 MiB HTTPS CDN fetch
     live_verification: not_run
   search_podcast_subscription_list_comment_replies:
     evidence: candidate_protocol

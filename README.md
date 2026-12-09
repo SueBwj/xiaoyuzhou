@@ -1,6 +1,6 @@
 # xiaoyuzhou
 
-`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, local 1.0.0 history snapshots, and local transcripts.
+`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, playback progress updates, episode details, read-only primary comments, local 1.0.0 history snapshots, and local or remote transcripts.
 
 ## Build & Test
 
@@ -67,16 +67,26 @@ Both commands default to the four minimal fields `eid`, `title`, `podcast_title`
 
 `xyz-axi history recent --input export.json` shows only the first history row in file order and any matching saved progress, with the same snapshot and coverage fields. An empty snapshot returns no rows; a missing ID or progress does not select a later row or become zero. It accepts `--fields` but not `--limit`.
 
-### Local transcripts
+### Episode details and primary comments
 
-Provide a local UTF-8 JSON array of objects with nonnegative integer `startMs` (milliseconds) and `text` fields. Input must be a regular file, not a symbolic link, and is limited to 10 MiB. Segments are sorted, equal timestamps are merged in input order, and empty or control-only text is removed. No URL is fetched. For example:
+`xyz-axi episode view <eid> [--full]` retrieves episode metadata and sanitized `shownotes` and `description` via `GET /v1/episode/get`. By default, `description` and `shownotes` are truncated to 1,000 characters with total character counts (`description_characters`, `shownotes_characters`) and a `--full` hint when truncated; `--full` returns the full sanitized text.
+
+`xyz-axi episode comments <eid> [--limit N] [--cursor <token>] [--order hot|time|timestamp] [--fields ...]` reads primary comments via `POST /v1/comment/list-primary` (read-only). `--limit` defaults to 20 (range 1–100), `--order` defaults to `hot`, and `--cursor` accepts the opaque `next_cursor` token from the prior page. `--fields` selects from `id`, `author_nickname`, `text`, `like_count`, `reply_count`, `pinned`, and `created_at`.
+
+### Local and remote transcripts
+
+`xyz-axi transcript view|search|export` accepts either `--input <file>` (local file) or `--eid <eid>` (remote episode transcript, mutually exclusive with `--input`).
+
+For `--eid <eid>`, `xyz-axi` fetches episode metadata (`GET /v1/episode/get`, resolving `transcriptMediaId`, `transcript.mediaId`, or `media.id`), requests the transcript URL (`POST /v1/episode-transcript/get`), and downloads the transcript JSON using an independent uncredentialed HTTPS client (`XYZAXITranscriptCDNClient`, limited to 10 MiB, with proxies, cookies, caches, and HTTP redirects disabled and zero account/device headers attached). Missing `transcriptMediaId` (`TRANSCRIPT_MEDIA_ID_MISSING`) is reported distinctly from episodes without a transcript (`TRANSCRIPT_NOT_AVAILABLE`).
+
+For local files, provide a UTF-8 JSON array of objects with nonnegative integer `startMs` (milliseconds) and `text` fields. Input must be a regular file, not a symbolic link, and is limited to 10 MiB. Segments are sorted, equal timestamps are merged in input order, and empty or control-only text is removed. No URL is fetched for `--input`. For example:
 
 ```sh
 xyz-axi transcript view --input transcript.json
-xyz-axi transcript view --input transcript.json --from 600 --to 900 --full
-xyz-axi transcript search 'keyword' --input transcript.json --context 1 --limit 20
+xyz-axi transcript view --eid <eid> --from 600 --to 900 --full
+xyz-axi transcript search 'keyword' --eid <eid> --context 1 --limit 20
 xyz-axi transcript export --input transcript.json --output transcript.md
-xyz-axi transcript export --input transcript.json --output transcript-copy.json --file-format json --format json
+xyz-axi transcript export --eid <eid> --output transcript-copy.json --file-format json --format json
 ```
 
 Time bounds are seconds and the interval is `[from,to)`. View defaults to the first 1,000 characters and reports truncation; `--full` removes that limit. Search is case-sensitive literal text; context counts adjacent segments within the requested interval and limit counts matching segments. Export writes a private new file atomically and refuses any existing destination. Markdown uses millisecond timestamps; JSON uses the same `startMs` and `text` input schema. `--file-format` controls the file independently of stdout's `--format`.

@@ -193,6 +193,8 @@ struct XYZAXIAuthTests {
             (.topListGet, "https://api.xiaoyuzhoufm.com/v1/top-list/get?category=HOT_EPISODES_IN_24_HOURS", "GET"),
             (.editorPickList, "https://api.xiaoyuzhoufm.com/v1/editor-pick/list-history", "POST"),
             (.discoveryFeedList, "https://api.xiaoyuzhoufm.com/v1/discovery-feed/list", "POST"),
+            (.commentPrimaryList, "https://api.xiaoyuzhoufm.com/v1/comment/list-primary", "POST"),
+            (.episodeTranscriptGet, "https://api.xiaoyuzhoufm.com/v1/episode-transcript/get", "POST"),
         ]
         #expect(pinned.count == XYZAXIOperation.allCases.count)
         for entry in pinned {

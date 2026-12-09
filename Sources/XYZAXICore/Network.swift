@@ -19,12 +19,14 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case topListGet = "recommendations.top_list"
     case editorPickList = "recommendations.editor_pick"
     case discoveryFeedList = "recommendations.discovery_feed"
+    case commentPrimaryList = "comment.primary_list"
+    case episodeTranscriptGet = "episode_transcript.get"
 
     public var host: String {
         switch self {
         case .qrCreate, .qrPoll, .webGetMe:
             return "web-api.xiaoyuzhoufm.com"
-        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList:
+        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList, .commentPrimaryList, .episodeTranscriptGet:
             return "api.xiaoyuzhoufm.com"
         }
     }
@@ -47,12 +49,14 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         case .topListGet: return "/v1/top-list/get"
         case .editorPickList: return "/v1/editor-pick/list-history"
         case .discoveryFeedList: return "/v1/discovery-feed/list"
+        case .commentPrimaryList: return "/v1/comment/list-primary"
+        case .episodeTranscriptGet: return "/v1/episode-transcript/get"
         }
     }
 
     public var method: String {
         switch self {
-        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList:
+        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList, .commentPrimaryList, .episodeTranscriptGet:
             return "POST"
         case .webGetMe, .profileGet, .userStatsGet, .episodeGet, .topListGet:
             return "GET"
@@ -64,7 +68,7 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         case .userStatsGet: return ["uid"]
         case .episodeGet: return ["eid"]
         case .topListGet: return ["category"]
-        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList:
+        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList, .commentPrimaryList, .episodeTranscriptGet:
             return []
         }
     }
@@ -95,7 +99,7 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
 
     public var isAppAuthenticatedOperation: Bool {
         switch self {
-        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList:
+        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList, .commentPrimaryList, .episodeTranscriptGet:
             return true
         case .qrCreate, .qrPoll, .webGetMe, .refreshToken:
             return false
@@ -115,6 +119,20 @@ public protocol XYZAXITransport: Sendable {
 public extension XYZAXITransport {
     func send(
         operation: XYZAXIOperation,
+        queryItems: [URLQueryItem],
+        headers: [String: String],
+        body: Data?
+    ) async throws -> HTTPResponseData {
+        guard queryItems.isEmpty else {
+            throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "query_not_supported_by_transport")
+        }
+        return try await send(operation: operation, headers: headers, body: body)
+    }
+}
+
+public extension XYZAXITransport {
+    func send(
+        operation: XYZAXIOperation,
         headers: [String: String],
         body: Data?
     ) async throws -> HTTPResponseData {
@@ -129,6 +147,17 @@ public enum XYZAXINetworkPolicy {
         "SKYROCKET_EPISODES",
         "NEW_STAR_EPISODES",
     ]
+
+    public static func isValidResourceID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 128 else { return false }
+        return value.utf8.allSatisfy { byte in
+            (65...90).contains(byte)
+                || (97...122).contains(byte)
+                || (48...57).contains(byte)
+                || byte == 95
+                || byte == 45
+        }
+    }
 
     public static func validateQueryItems(_ items: [URLQueryItem], operation: XYZAXIOperation) throws {
         let required = operation.allowedQueryParameters
@@ -152,6 +181,9 @@ public enum XYZAXINetworkPolicy {
             }
             if operation == .topListGet && !allowedTopListCategories.contains(value) {
                 throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
+            }
+            if item.name == "eid", (item.value != value || !isValidResourceID(value)) {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_episode_query")
             }
         }
     }
@@ -262,6 +294,25 @@ private final class AXITaskIDBox: @unchecked Sendable {
     }
 }
 
+private func makeHardenedEphemeralConfiguration(
+    timeoutSeconds: TimeInterval,
+    protocolClasses: [AnyClass]?
+) -> URLSessionConfiguration {
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.urlCache = nil
+    config.urlCredentialStorage = nil
+    config.httpAdditionalHeaders = nil
+    config.timeoutIntervalForRequest = timeoutSeconds
+    config.timeoutIntervalForResource = timeoutSeconds
+    if let protocolClasses {
+        config.protocolClasses = protocolClasses
+    }
+    return config
+}
+
 /// Ephemeral URLSession transport enforcing proxy disabling, cookie disabling,
 /// redirect blocking, and strict endpoint allowlisting.
 public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendable {
@@ -273,17 +324,10 @@ public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendab
         timeoutSeconds: TimeInterval = 20.0,
         protocolClasses: [AnyClass]? = nil
     ) {
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = timeoutSeconds
-        config.timeoutIntervalForResource = timeoutSeconds
-        if let protocolClasses {
-            config.protocolClasses = protocolClasses
-        }
+        let config = makeHardenedEphemeralConfiguration(
+            timeoutSeconds: timeoutSeconds,
+            protocolClasses: protocolClasses
+        )
         let delegate = AXIRedirectBlockingDelegate()
         self.delegate = delegate
         self.configuration = config
@@ -355,5 +399,266 @@ public final class XYZAXIURLSessionTransport: XYZAXITransport, @unchecked Sendab
             }
         }
         return HTTPResponseData(statusCode: http.statusCode, headers: headerMap, body: data)
+    }
+}
+
+public protocol TranscriptCDNTransport: Sendable {
+    func fetchTranscript(from url: URL) async throws -> Data
+}
+
+public enum TranscriptCDNError: Error, Sendable, Equatable {
+    case payloadTooLarge(limitBytes: Int)
+}
+
+private final class TranscriptCDNDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct TaskState {
+        let continuation: CheckedContinuation<Data, Error>
+        var buffer = Data()
+        var redirected = false
+        var oversized = false
+        var httpStatus: Int?
+    }
+
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private var states: [Int: TaskState] = [:]
+    static let operationName = "episode_transcript.cdn_download"
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    func register(taskIdentifier: Int, continuation: CheckedContinuation<Data, Error>) {
+        lock.lock()
+        states[taskIdentifier] = TaskState(continuation: continuation)
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        lock.lock()
+        if var state = states[task.taskIdentifier] {
+            state.redirected = true
+            state.httpStatus = response.statusCode
+            states[task.taskIdentifier] = state
+        }
+        lock.unlock()
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        var shouldCancelRedirect = false
+        var shouldCancelOversize = false
+        lock.lock()
+        if var state = states[dataTask.taskIdentifier] {
+            state.httpStatus = http.statusCode
+            if (300...399).contains(http.statusCode) {
+                state.redirected = true
+                shouldCancelRedirect = true
+            } else if http.expectedContentLength > Int64(maxBytes) {
+                state.oversized = true
+                shouldCancelOversize = true
+            }
+            states[dataTask.taskIdentifier] = state
+        }
+        lock.unlock()
+
+        if shouldCancelRedirect || shouldCancelOversize {
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var cancelTask = false
+        lock.lock()
+        if var state = states[dataTask.taskIdentifier] {
+            if state.oversized {
+                cancelTask = true
+            } else if state.buffer.count + data.count > maxBytes {
+                state.oversized = true
+                state.buffer.removeAll(keepingCapacity: false)
+                states[dataTask.taskIdentifier] = state
+                cancelTask = true
+            } else {
+                state.buffer.append(data)
+                states[dataTask.taskIdentifier] = state
+            }
+        }
+        lock.unlock()
+
+        if cancelTask {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let state = states.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+
+        guard let state else { return }
+
+        if state.redirected {
+            state.continuation.resume(
+                throwing: ExporterError.redirectRejected(
+                    operation: Self.operationName,
+                    status: state.httpStatus ?? 302
+                )
+            )
+            return
+        }
+        if state.oversized {
+            state.continuation.resume(throwing: TranscriptCDNError.payloadTooLarge(limitBytes: maxBytes))
+            return
+        }
+        if let error {
+            if let status = state.httpStatus, !(200...299).contains(status) {
+                state.continuation.resume(
+                    throwing: ExporterError.httpFailure(operation: Self.operationName, status: status)
+                )
+            } else {
+                let nsErr = error as NSError
+                state.continuation.resume(
+                    throwing: ExporterError.transportFailure(
+                        operation: Self.operationName,
+                        detail: "\(nsErr.domain):\(nsErr.code)"
+                    )
+                )
+            }
+            return
+        }
+        guard let status = state.httpStatus else {
+            state.continuation.resume(
+                throwing: ExporterError.invalidResponseShape(operation: Self.operationName)
+            )
+            return
+        }
+        guard (200...299).contains(status) else {
+            state.continuation.resume(
+                throwing: ExporterError.httpFailure(operation: Self.operationName, status: status)
+            )
+            return
+        }
+        state.continuation.resume(returning: state.buffer)
+    }
+}
+
+/// Independent, uncredentialed HTTPS downloader for transcript CDN URLs.
+/// Disables proxies, cookies, caches, credential storage, and HTTP redirects,
+/// enforces a 10 MiB ceiling, and never attaches account or device headers.
+public final class XYZAXITranscriptCDNClient: TranscriptCDNTransport, @unchecked Sendable {
+    public static let maxTranscriptBytes = 10 * 1024 * 1024
+    public static let forbiddenHeaderNames: Set<String> = [
+        "x-jike-access-token",
+        "x-jike-refresh-token",
+        "x-jike-device-id",
+        "x-jike-device-properties",
+        "authorization",
+        "cookie",
+        "local-time",
+    ]
+
+    private let session: URLSession
+    private let delegate: TranscriptCDNDelegate
+    public let configuration: URLSessionConfiguration
+
+    public init(
+        timeoutSeconds: TimeInterval = 30.0,
+        maxBytes: Int = XYZAXITranscriptCDNClient.maxTranscriptBytes,
+        protocolClasses: [AnyClass]? = nil
+    ) {
+        let config = makeHardenedEphemeralConfiguration(
+            timeoutSeconds: timeoutSeconds,
+            protocolClasses: protocolClasses
+        )
+        let delegate = TranscriptCDNDelegate(maxBytes: maxBytes)
+        self.delegate = delegate
+        self.configuration = config
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    public static func validateCDNURL(_ url: URL) throws {
+        let op = TranscriptCDNDelegate.operationName
+        guard url.scheme?.lowercased() == "https" else {
+            throw ExporterError.disallowedRequest(operation: op, reason: "non_https_scheme")
+        }
+        guard url.user == nil && url.password == nil else {
+            throw ExporterError.disallowedRequest(operation: op, reason: "userinfo_forbidden")
+        }
+        guard url.port == nil else {
+            throw ExporterError.disallowedRequest(operation: op, reason: "explicit_port_forbidden")
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            throw ExporterError.disallowedRequest(operation: op, reason: "missing_host")
+        }
+        if isLocalOrPrivateHost(host) {
+            throw ExporterError.disallowedRequest(operation: op, reason: "disallowed_private_host")
+        }
+    }
+
+    private static func isLocalOrPrivateHost(_ host: String) -> Bool {
+        if host == "localhost" || host == "::1" || host == "[::1]" || host == "0.0.0.0" {
+            return true
+        }
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
+            return false
+        }
+        if octets[0] == 127 || octets[0] == 10 || octets[0] == 0 {
+            return true
+        }
+        if octets[0] == 169 && octets[1] == 254 {
+            return true
+        }
+        if octets[0] == 192 && octets[1] == 168 {
+            return true
+        }
+        if octets[0] == 172 && (16...31).contains(octets[1]) {
+            return true
+        }
+        return false
+    }
+
+    public func fetchTranscript(from url: URL) async throws -> Data {
+        try Self.validateCDNURL(url)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Xiaoyuzhou/2.99.1(android 28)", forHTTPHeaderField: "User-Agent")
+
+        let headerKeys = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
+        if !headerKeys.isDisjoint(with: Self.forbiddenHeaderNames) {
+            throw ExporterError.disallowedRequest(
+                operation: TranscriptCDNDelegate.operationName,
+                reason: "credential_header_forbidden"
+            )
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let task = session.dataTask(with: request)
+            delegate.register(taskIdentifier: task.taskIdentifier, continuation: continuation)
+            task.resume()
+        }
     }
 }
