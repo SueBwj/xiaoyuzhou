@@ -1,6 +1,6 @@
 # xiaoyuzhou
 
-`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, account listening history, listening stats, playback queue, local 1.0.0 history snapshots, and local transcripts.
+`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, local 1.0.0 history snapshots, and local transcripts.
 
 ## Build & Test
 
@@ -42,6 +42,14 @@ The default structured output is TOON 4.4.0; `--format json` selects equivalent 
 Running `xyz-axi` (or `xyz-axi --format json`) without a subcommand checks local Keychain state:
 - When not logged in, it makes zero network requests and reports `status: not_logged_in` with next-step help.
 - When logged in, it fetches a lightweight content-first summary (`total_played_seconds`, `total_played_formatted`, `queue_count`, and up to 3 `recent_history` rows) with 401 single-refresh recovery and contextual `help`.
+
+### Subscription inbox & recommendations
+
+`xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields ...]` fetches one paginated page of subscription updates (`POST /v2/inbox/list`, default `--limit 20`, range `1–100`) using the authenticated local Keychain session.
+
+`xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields ...]` fetches recommended episodes from the three top-list charts (`GET /v1/top-list/get`), editor picks (`POST /v1/editor-pick/list-history`), and personalized discovery feed (`POST /v1/discovery-feed/list`), preserving cursor-loop detection and the 1–8 `--max-pages` budget guardrail (default `1`).
+
+Both commands default to the four minimal fields `eid`, `title`, `podcast_title`, and `pub_date` (with optional `duration_seconds`, `pid`, `description`, and `rank` on recommendations via `--fields`), emit explicit `empty`, `has_more`, `next_cursor`, `stop_reason`, `description_truncated`, and contextual `help` hints, and never expose credentials or raw cursors in errors. On `recommendations list`, `rank` is populated only for chart kinds (`hot`, `trending`, `new`) and is `null` for `editor` and `for-you`. When `--fields` includes `description`, previews truncate at 1,000 characters and set `description_truncated: true` with a contextual help hint.
 
 ### History, stats, and playback queue
 

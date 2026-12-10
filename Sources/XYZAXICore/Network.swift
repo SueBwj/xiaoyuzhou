@@ -1,7 +1,7 @@
 import Foundation
 import XiaoyuzhouExporterCore
 
-/// Closed allowlist of HTTPS endpoints that `xyz-axi` may contact in this stage.
+/// Closed allowlist of HTTPS endpoints that `xyz-axi` may contact.
 public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case qrCreate = "auth.qr_create"
     case qrPoll = "auth.qr_poll"
@@ -15,12 +15,16 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case playlistPatch = "playlist.patch"
     case episodeGet = "episode.get"
     case playbackProgressUpdate = "playback_progress.update"
+    case inboxList = "inbox.list"
+    case topListGet = "recommendations.top_list"
+    case editorPickList = "recommendations.editor_pick"
+    case discoveryFeedList = "recommendations.discovery_feed"
 
     public var host: String {
         switch self {
         case .qrCreate, .qrPoll, .webGetMe:
             return "web-api.xiaoyuzhoufm.com"
-        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate:
+        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList:
             return "api.xiaoyuzhoufm.com"
         }
     }
@@ -39,14 +43,18 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         case .playlistPatch: return "/v1/playlist/patch"
         case .episodeGet: return "/v1/episode/get"
         case .playbackProgressUpdate: return "/v1/playback-progress/update"
+        case .inboxList: return "/v2/inbox/list"
+        case .topListGet: return "/v1/top-list/get"
+        case .editorPickList: return "/v1/editor-pick/list-history"
+        case .discoveryFeedList: return "/v1/discovery-feed/list"
         }
     }
 
     public var method: String {
         switch self {
-        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate:
+        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList:
             return "POST"
-        case .webGetMe, .profileGet, .userStatsGet, .episodeGet:
+        case .webGetMe, .profileGet, .userStatsGet, .episodeGet, .topListGet:
             return "GET"
         }
     }
@@ -55,7 +63,8 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         switch self {
         case .userStatsGet: return ["uid"]
         case .episodeGet: return ["eid"]
-        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate:
+        case .topListGet: return ["category"]
+        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate, .inboxList, .editorPickList, .discoveryFeedList:
             return []
         }
     }
@@ -86,7 +95,7 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
 
     public var isAppAuthenticatedOperation: Bool {
         switch self {
-        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate:
+        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate, .inboxList, .topListGet, .editorPickList, .discoveryFeedList:
             return true
         case .qrCreate, .qrPoll, .webGetMe, .refreshToken:
             return false
@@ -115,6 +124,12 @@ public extension XYZAXITransport {
 
 /// Validates every outbound URLRequest against the closed `xyz-axi` allowlist.
 public enum XYZAXINetworkPolicy {
+    public static let allowedTopListCategories: Set<String> = [
+        "HOT_EPISODES_IN_24_HOURS",
+        "SKYROCKET_EPISODES",
+        "NEW_STAR_EPISODES",
+    ]
+
     public static func validateQueryItems(_ items: [URLQueryItem], operation: XYZAXIOperation) throws {
         let required = operation.allowedQueryParameters
         if required.isEmpty {
@@ -133,6 +148,9 @@ public enum XYZAXINetworkPolicy {
                   let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty
             else {
+                throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
+            }
+            if operation == .topListGet && !allowedTopListCategories.contains(value) {
                 throw ExporterError.disallowedRequest(operation: operation.rawValue, reason: "invalid_query_parameters")
             }
         }

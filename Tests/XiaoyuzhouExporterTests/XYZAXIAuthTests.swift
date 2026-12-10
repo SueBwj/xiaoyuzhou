@@ -189,6 +189,10 @@ struct XYZAXIAuthTests {
             (.playlistPatch, "https://api.xiaoyuzhoufm.com/v1/playlist/patch", "POST"),
             (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get?eid=e1", "GET"),
             (.playbackProgressUpdate, "https://api.xiaoyuzhoufm.com/v1/playback-progress/update", "POST"),
+            (.inboxList, "https://api.xiaoyuzhoufm.com/v2/inbox/list", "POST"),
+            (.topListGet, "https://api.xiaoyuzhoufm.com/v1/top-list/get?category=HOT_EPISODES_IN_24_HOURS", "GET"),
+            (.editorPickList, "https://api.xiaoyuzhoufm.com/v1/editor-pick/list-history", "POST"),
+            (.discoveryFeedList, "https://api.xiaoyuzhoufm.com/v1/discovery-feed/list", "POST"),
         ]
         #expect(pinned.count == XYZAXIOperation.allCases.count)
         for entry in pinned {
