@@ -1,0 +1,3 @@
+[workspace]
+members = ["rust/xyz-axi"]
+resolver = "3"
