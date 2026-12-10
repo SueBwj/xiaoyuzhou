@@ -152,3 +152,13 @@ fn version_and_invalid_combinations_are_consistent() {
         }
     }
 }
+
+#[test]
+fn extra_argument_after_version_is_named() {
+    for flag in ["--version", "-v", "-V"] {
+        let output = cli(&[flag, "--wrong", "--format", "json"]);
+        assert_eq!(output.status.code(), Some(2));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["error"], "Unknown or unsupported argument: --wrong");
+    }
+}

@@ -289,7 +289,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                     .or_else(|| extra.first().copied()),
                 ["auth", "--help" | "-h", extra @ ..] => extra.first().copied(),
                 ["auth", command, ..] => Some(*command),
-                ["--help" | "-h", extra @ ..] => extra.first().copied(),
+                ["--help" | "-h" | "--version" | "-v" | "-V", extra @ ..] => extra.first().copied(),
                 [command, ..] => Some(*command),
                 [] => None,
             }

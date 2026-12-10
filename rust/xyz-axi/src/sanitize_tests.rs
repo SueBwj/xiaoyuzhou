@@ -8,7 +8,6 @@ fn preserves_plain_multilingual_transcript() {
     );
 }
 
-// The existing sanitizer strips terminal escapes and normalizes line endings.
 #[test]
 fn removes_terminal_sequences_and_controls() {
     assert_eq!(
