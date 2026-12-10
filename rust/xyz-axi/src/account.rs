@@ -25,12 +25,49 @@ fn parse_session(bytes: &[u8]) -> Result<Value, &'static str> {
     Ok(value)
 }
 
-fn expired(response: &ApiResponse) -> bool {
-    response.status == 401
-        || serde_json::from_slice::<Value>(&response.body)
-            .ok()
-            .and_then(|v| v.get("code").and_then(Value::as_i64))
-            == Some(401)
+fn expired(response: &ApiResponse) -> Result<bool, &'static str> {
+    use serde_json::value::RawValue;
+    let object: std::collections::BTreeMap<String, Box<RawValue>> =
+        match serde_json::from_slice(&response.body) {
+            Ok(value) => value,
+            Err(_) if response.status == 401 => return Err("AMBIGUOUS_RESPONSE"),
+            Err(_) => return Ok(false),
+        };
+    // Escaped or duplicate keys cannot establish an unambiguous service rejection.
+    if response.body.contains(&b'\\')
+        || response
+            .body
+            .windows(6)
+            .filter(|part| *part == b"\"code\"")
+            .count()
+            > 1
+    {
+        return if response.status == 401 {
+            Err("AMBIGUOUS_RESPONSE")
+        } else {
+            Ok(false)
+        };
+    }
+    let token = object.get("code").map(|value| value.get());
+    let explicit_code = token.is_some_and(|text| {
+        text == "401"
+            || text
+                .strip_prefix("401.")
+                .is_some_and(|fraction| !fraction.is_empty() && fraction.bytes().all(|b| b == b'0'))
+    });
+    let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| "AMBIGUOUS_RESPONSE")?;
+    let contradictory = parsed.get("success").and_then(Value::as_bool) == Some(true)
+        || parsed.get("data").is_some_and(|data| !data.is_null());
+    if response.status == 401 || explicit_code {
+        if contradictory
+            || (response.status == 401 && token.is_some() && !explicit_code)
+            || (explicit_code && response.status != 401 && !(200..300).contains(&response.status))
+        {
+            return Err("AMBIGUOUS_RESPONSE");
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn refreshed<T>(transport: &mut T, bytes: &[u8]) -> Result<Vec<u8>, &'static str>
@@ -103,7 +140,7 @@ where
         Err("NOT_LOGGED_IN") => return Ok((false, false)),
         Err(error) => return Err(error),
     };
-    let response = client.request(Operation::ProfileGet, None, None)?;
+    let response = client.request_checked(Operation::ProfileGet, None, None)?;
     let body = crate::account_reads::json_response(response).map_err(|_| "PROFILE_FAILED")?;
     let uid = body
         .pointer("/data/uid")
@@ -179,6 +216,32 @@ where
         }
     }
 
+    pub fn request_checked(
+        &self,
+        operation: Operation,
+        query: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> TransportResult {
+        let response = self.request(operation, query, body)?;
+        if !(200..300).contains(&response.status) {
+            return Err("REQUEST_FAILED");
+        }
+        let value: Value =
+            serde_json::from_slice(&response.body).map_err(|_| "INVALID_RESPONSE")?;
+        if !value.is_object() {
+            return Err("INVALID_RESPONSE");
+        }
+        if value.get("success").and_then(Value::as_bool) == Some(false)
+            || value
+                .get("code")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0 && code != 200)
+        {
+            return Err("REQUEST_FAILED");
+        }
+        Ok(response)
+    }
+
     pub fn request(
         &self,
         operation: Operation,
@@ -228,7 +291,7 @@ where
         self.terminal(None)?;
         let mut response = result?;
         self.terminal(crate::network::blocked(&response))?;
-        if expired(&response) {
+        if expired(&response)? {
             let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
             while state.refreshing && state.failure.is_none() {
                 state = self
@@ -312,7 +375,7 @@ where
                 response = result?;
             }
             self.terminal(crate::network::blocked(&response))?;
-            if expired(&response) {
+            if expired(&response)? {
                 self.terminal(Some("AUTH_EXPIRED"))?;
             }
         }
@@ -677,6 +740,196 @@ mod tests {
             *calls.lock().unwrap(),
             ["PlaylistPatch", "RefreshToken", "PlaylistPatch"]
         );
+    }
+
+    #[test]
+    fn progress_service_401_recovers_once_without_replaying_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"synthetic-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Mutex::new(Vec::new());
+        let client = AccountClient::new(dir.path(), store, |operation, _, headers: HeaderMap, _: Option<Vec<u8>>| {
+            calls.lock().unwrap().push(format!("{operation:?}"));
+            let body = match operation {
+                Operation::PlaybackProgressUpdate if headers["x-jike-access-token"] == "synthetic-old-access" => json!({"code":401}),
+                Operation::RefreshToken => json!({"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"}),
+                Operation::PlaybackProgressUpdate => json!({"data":{"success":true}}),
+                _ => panic!("unexpected request"),
+            };
+            Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+        }).unwrap();
+        assert_eq!(
+            client
+                .request(
+                    Operation::PlaybackProgressUpdate,
+                    None,
+                    Some(b"{}".to_vec())
+                )
+                .unwrap()
+                .status,
+            200
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "PlaybackProgressUpdate",
+                "RefreshToken",
+                "PlaybackProgressUpdate"
+            ]
+        );
+    }
+
+    #[test]
+    fn both_writes_accept_http_and_service_401_once() {
+        for operation in [Operation::PlaylistPatch, Operation::PlaybackProgressUpdate] {
+            for service_code in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                let store = Store::default();
+                let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"synthetic-device"});
+                coordination::commit(
+                    dir.path(),
+                    &store,
+                    0,
+                    false,
+                    &serde_json::to_vec(&session).unwrap(),
+                )
+                .unwrap();
+                let calls = Mutex::new(0);
+                let client = AccountClient::new(dir.path(), store, |op, _, headers: HeaderMap, _: Option<Vec<u8>>| {
+                    *calls.lock().unwrap() += 1;
+                    let (status, body) = if matches!(op, Operation::RefreshToken) {
+                        (200, json!({"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"}))
+                    } else if headers["x-jike-access-token"] == "synthetic-old-access" {
+                        (if service_code { 200 } else { 401 }, json!({"code":401}))
+                    } else { (200, json!({"data":{"kind":"ACK"}})) };
+                    Ok(ApiResponse { status, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+                }).unwrap();
+                assert_eq!(
+                    client
+                        .request(operation, None, Some(b"{}".to_vec()))
+                        .unwrap()
+                        .status,
+                    200
+                );
+                assert_eq!(*calls.lock().unwrap(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn write_retries_only_unambiguous_integral_401() {
+        for (status, body, retry) in [
+            (200, br#"{"code":401.0}"#.as_slice(), true),
+            (200, br#"{"code":401.1}"#.as_slice(), false),
+            (200, br#"{"code":"401"}"#.as_slice(), false),
+            (200, br#"{"code":401.0000000000000001}"#.as_slice(), false),
+            (
+                200,
+                br#"{"code":401,"data":{"kind":"ACK"}}"#.as_slice(),
+                false,
+            ),
+            (503, br#"{"code":401}"#.as_slice(), false),
+            (401, br#"{"code":401.1}"#.as_slice(), false),
+            (401, b"not json".as_slice(), false),
+            (200, br#"{"code":401,"code":0}"#.as_slice(), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let store = Store::default();
+            let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"synthetic-device"});
+            coordination::commit(
+                dir.path(),
+                &store,
+                0,
+                false,
+                &serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let calls = Mutex::new(0);
+            let client = AccountClient::new(dir.path(), store, |operation, _, headers: HeaderMap, _: Option<Vec<u8>>| {
+                *calls.lock().unwrap() += 1;
+                if matches!(operation, Operation::RefreshToken) {
+                    return Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: br#"{"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"}"#.to_vec() });
+                }
+                if headers["x-jike-access-token"] == "synthetic-new-access" {
+                    return Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: br#"{"data":{"kind":"ACK"}}"#.to_vec() });
+                }
+                Ok(ApiResponse { status, headers: HeaderMap::new(), body: body.to_vec() })
+            }).unwrap();
+            let outcome = client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec()));
+            if retry {
+                assert_eq!(outcome.unwrap().status, 200);
+            }
+            assert_eq!(
+                *calls.lock().unwrap(),
+                if retry { 3 } else { 1 },
+                "status {status}, body {:?}",
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_write_failure_is_not_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Mutex::new(0);
+        let client = AccountClient::new(
+            dir.path(),
+            store,
+            |_: Operation, _: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
+                *calls.lock().unwrap() += 1;
+                Err("NETWORK_ERROR")
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            client.request(
+                Operation::PlaybackProgressUpdate,
+                None,
+                Some(b"{}".to_vec())
+            ),
+            Err("NETWORK_ERROR")
+        ));
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[test]
