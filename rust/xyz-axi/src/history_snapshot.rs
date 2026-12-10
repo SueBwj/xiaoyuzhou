@@ -70,10 +70,16 @@ fn swift_integer(value: &Value) -> Option<i64> {
     }
 }
 
+struct SnapshotProgress {
+    record_status: String,
+    seconds: Option<i64>,
+    field_state: Option<String>,
+}
+
 pub struct Snapshot {
     exported_at: String,
-    history: Vec<Value>,
-    progress: HashMap<String, Vec<Value>>,
+    history: Vec<HistoryInput>,
+    progress: HashMap<String, Vec<SnapshotProgress>>,
     coverage: &'static str,
 }
 
@@ -85,17 +91,20 @@ impl Snapshot {
             return Err("Invalid or unsupported export JSON");
         }
         let exported_at = input.exported_at;
-        let history: Vec<Value> = input.records.play_history.into_iter().map(|row| json!({"eid":row.eid,"pid":row.pid,"title":row.title,"podcastTitle":row.podcast_title})).collect();
-        let mut progress: HashMap<String, Vec<Value>> = HashMap::new();
+        let history = input.records.play_history;
+        let mut progress: HashMap<String, Vec<SnapshotProgress>> = HashMap::new();
         for entry in input.records.episode_progress {
             let seconds = entry
                 .progress_seconds
                 .as_ref()
                 .map(|v| swift_integer(v).ok_or("Invalid export JSON"))
                 .transpose()?;
-            let eid = entry.eid;
-            let value = json!({"recordStatus":entry.record_status,"progressSeconds":seconds,"fieldStates":entry.field_states.map(|fields| json!({"progressSeconds":fields.progress_seconds}))});
-            progress.entry(eid).or_default().push(value);
+            let value = SnapshotProgress {
+                record_status: entry.record_status,
+                seconds,
+                field_state: entry.field_states.map(|fields| fields.progress_seconds),
+            };
+            progress.entry(entry.eid).or_default().push(value);
         }
         let metadata: Option<Value> = input
             .metadata
@@ -171,22 +180,15 @@ impl Snapshot {
             .iter()
             .take(limit)
             .map(|row| {
-                let eid = row.get("eid").and_then(Value::as_str);
+                let eid = row.eid.as_deref();
                 let key = eid
                     .map(|id| if exact { id } else { id.trim() })
                     .filter(|id| !id.trim().is_empty());
                 let matches = key.and_then(|id| self.progress.get(id));
                 let (status, seconds) = match matches.map(Vec::as_slice) {
-                    Some([entry]) => match entry.get("recordStatus").and_then(Value::as_str) {
-                        Some("returned") => match entry
-                            .pointer("/fieldStates/progressSeconds")
-                            .and_then(Value::as_str)
-                        {
-                            Some("present") => match entry
-                                .get("progressSeconds")
-                                .and_then(Value::as_i64)
-                                .filter(|n| *n >= 0)
-                            {
+                    Some([entry]) => match entry.record_status.as_str() {
+                        "returned" => match entry.field_state.as_deref() {
+                            Some("present") => match entry.seconds.filter(|n| *n >= 0) {
                                 Some(n) => ("present", json!(n)),
                                 None => ("unknown", Value::Null),
                             },
@@ -194,11 +196,9 @@ impl Snapshot {
                             Some("explicit_null") => ("explicit_null", Value::Null),
                             _ => ("unknown", Value::Null),
                         },
-                        Some("not_returned") => ("not_returned", Value::Null),
-                        Some("unverified_request_failed") => {
-                            ("unverified_request_failed", Value::Null)
-                        }
-                        Some("rejected_anomaly") => ("rejected_anomaly", Value::Null),
+                        "not_returned" => ("not_returned", Value::Null),
+                        "unverified_request_failed" => ("unverified_request_failed", Value::Null),
+                        "rejected_anomaly" => ("rejected_anomaly", Value::Null),
                         _ => ("unknown", Value::Null),
                     },
                     Some(entries) if entries.len() > 1 => ("ambiguous", Value::Null),
@@ -207,18 +207,9 @@ impl Snapshot {
                 let mut selected = serde_json::Map::new();
                 for field in fields {
                     let value = match *field {
-                        "eid" => row
-                            .get("eid")
-                            .and_then(Value::as_str)
-                            .map_or(Value::Null, |v| json!(v)),
-                        "title" => row
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map_or(Value::Null, |v| json!(v)),
-                        "podcast_title" => row
-                            .get("podcastTitle")
-                            .and_then(Value::as_str)
-                            .map_or(Value::Null, |v| json!(v)),
+                        "eid" => json!(row.eid),
+                        "title" => json!(row.title),
+                        "podcast_title" => json!(row.podcast_title),
                         "progress_seconds" => seconds.clone(),
                         "progress_status" => json!(status),
                         _ => unreachable!(),
@@ -236,16 +227,18 @@ impl Snapshot {
     }
 
     pub fn summary(&self) -> (Value, u8) {
-        fn counts(rows: &[Value], field: &str) -> (usize, usize, usize) {
+        fn counts(rows: &[HistoryInput], field: &str) -> (usize, usize, usize) {
             let mut ids = HashSet::new();
             let mut missing = 0;
             let mut duplicates = 0;
             for row in rows {
-                match row
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                match (if field == "eid" {
+                    row.eid.as_deref()
+                } else {
+                    row.pid.as_deref()
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 {
                     Some(id) if !ids.insert(id) => duplicates += 1,
                     Some(_) => {}

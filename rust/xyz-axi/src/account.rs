@@ -47,20 +47,9 @@ fn exact_service_401(text: &str) -> bool {
     significant == "401" && i64::from(exponent) - fraction as i64 + trailing as i64 == 0
 }
 
-fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
-    if !write {
-        if response.status == 401 {
-            return Ok(true);
-        }
-        let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-        return Ok(value.get("code").and_then(Value::as_f64) == Some(401.0));
-    }
-    if response.status == 409 {
-        return Ok(false);
-    }
+pub fn parse_response_body(bytes: &[u8]) -> Result<Value, &'static str> {
     use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-    use serde_json::value::RawValue;
-    struct Unique(std::collections::BTreeMap<String, Box<RawValue>>);
+    struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             struct UniqueVisitor;
@@ -70,40 +59,60 @@ fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
                     f.write_str("a JSON object with unique keys")
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
-                    let mut values = std::collections::BTreeMap::new();
-                    while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
+                    let mut values = serde_json::Map::new();
+                    while let Some((key, value)) = map.next_entry::<String, Value>()? {
                         if values.insert(key, value).is_some() {
                             return Err(serde::de::Error::custom("duplicate key"));
                         }
                     }
-                    Ok(Unique(values))
+                    Ok(Unique(Value::Object(values)))
                 }
             }
             deserializer.deserialize_map(UniqueVisitor)
         }
     }
-    let object: Unique = match serde_json::from_slice(&response.body) {
-        Ok(value) => value,
-        Err(_) => return Err("AMBIGUOUS_RESPONSE"),
-    };
-    let token = object.0.get("code").map(|value| value.get());
-    let explicit_code = token.is_some_and(exact_service_401);
-    let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| "AMBIGUOUS_RESPONSE")?;
+    serde_json::from_slice::<Unique>(bytes)
+        .map(|value| value.0)
+        .map_err(|_| "INVALID_RESPONSE")
+}
+
+fn expired(
+    status: u16,
+    body: &Result<Value, &'static str>,
+    write: bool,
+) -> Result<bool, &'static str> {
+    if !write {
+        if status == 401 {
+            return Ok(true);
+        }
+        return Ok(body
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("code"))
+            .and_then(Value::as_f64)
+            == Some(401.0));
+    }
+    if status == 409 {
+        return Ok(false);
+    }
+    let parsed = body.as_ref().map_err(|_| "AMBIGUOUS_RESPONSE")?;
+    let token = parsed.get("code");
+    let explicit_code = token
+        .and_then(Value::as_number)
+        .is_some_and(|number| exact_service_401(&number.to_string()));
     let contradictory = parsed.get("success").and_then(Value::as_bool) == Some(true)
         || parsed.get("data").is_some_and(|data| !data.is_null());
-    if response.status == 401 || explicit_code {
+    if status == 401 || explicit_code {
         if contradictory
-            || !status_fields_valid(&parsed)
-            || (response.status == 401 && token.is_some() && !explicit_code)
-            || (explicit_code && response.status != 401 && !(200..300).contains(&response.status))
+            || !status_fields_valid(parsed)
+            || (status == 401 && token.is_some() && !explicit_code)
+            || (explicit_code && status != 401 && !(200..300).contains(&status))
         {
             return Err("AMBIGUOUS_RESPONSE");
         }
         return Ok(true);
     }
-    if (200..300).contains(&response.status)
-        && (service_failed(&parsed) || !status_fields_valid(&parsed))
-    {
+    if (200..300).contains(&status) && (service_failed(parsed) || !status_fields_valid(parsed)) {
         return Err("REQUEST_FAILED");
     }
     Ok(false)
@@ -148,13 +157,20 @@ where
     );
     let response =
         transport(Operation::RefreshToken, headers, None).map_err(|_| "REFRESH_FAILED")?;
-    if let Some(reason) = crate::network::blocked(&response) {
+    let parsed = if response.body.is_empty() {
+        Ok(Value::Null)
+    } else {
+        parse_response_body(&response.body)
+    };
+    if let Some(reason) =
+        crate::network::blocked_with_body(response.status, parsed.as_ref().unwrap_or(&Value::Null))
+    {
         return Err(reason);
     }
     if !(200..300).contains(&response.status) {
         return Err("REFRESH_FAILED");
     }
-    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    let body = parsed.map_err(|_| "REFRESH_FAILED")?;
     if (!body.is_null() && (!body.is_object() || !status_fields_valid(&body)))
         || service_failed(&body)
     {
@@ -259,6 +275,13 @@ where
         })
     }
 
+    pub fn was_refreshed(&self) -> Result<bool, &'static str> {
+        self.state
+            .lock()
+            .map(|state| state.refreshed)
+            .map_err(|_| "CREDENTIAL_UNREADABLE")
+    }
+
     pub(crate) fn terminal(&self, reason: Option<&'static str>) -> Result<(), &'static str> {
         let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
         if state.failure.is_none() {
@@ -273,21 +296,34 @@ where
         }
     }
 
-    fn retry_session(&self, expected: &[u8]) -> Result<Vec<u8>, &'static str> {
-        self.terminal(None)?;
-        let (_, current) = coordination::load_session(&self.directory, &self.store)
-            .map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let Some(current) = current else {
-            self.terminal(Some("SESSION_CHANGED"))?;
-            unreachable!();
+    fn retry_send(
+        &self,
+        expected: &[u8],
+        write: bool,
+        send: impl FnOnce(&[u8]) -> TransportResult,
+    ) -> TransportResult {
+        let send_current = |current: Option<Vec<u8>>| {
+            self.terminal(None)?;
+            let Some(current) = current else {
+                self.terminal(Some("SESSION_CHANGED"))?;
+                unreachable!();
+            };
+            let expected_id = field(&parse_session(expected)?, "deviceId")?.to_owned();
+            let current_id = field(&parse_session(&current)?, "deviceId")?.to_owned();
+            if expected_id != current_id {
+                self.terminal(Some("SESSION_CHANGED"))?;
+            }
+            self.terminal(None)?;
+            send(&current)
         };
-        let expected_id = field(&parse_session(expected)?, "deviceId")?.to_owned();
-        let current_id = field(&parse_session(&current)?, "deviceId")?.to_owned();
-        if expected_id != current_id {
-            self.terminal(Some("SESSION_CHANGED"))?;
+        if write {
+            coordination::with_session(&self.directory, &self.store, send_current)
+                .map_err(|_| "CREDENTIAL_UNREADABLE")?
+        } else {
+            let (_, current) = coordination::load_session(&self.directory, &self.store)
+                .map_err(|_| "CREDENTIAL_UNREADABLE")?;
+            send_current(current)
         }
-        self.terminal(None)?;
-        Ok(current)
     }
 
     pub fn request_json(
@@ -296,8 +332,8 @@ where
         query: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<Value, &'static str> {
-        let response = self.request(operation, query, body)?;
-        crate::account_reads::json_response(&response)
+        let (response, parsed) = self.request_interpreted(operation, query, body)?;
+        crate::account_reads::checked_response(response.status, parsed)
     }
 
     #[allow(dead_code)]
@@ -307,17 +343,28 @@ where
         query: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> TransportResult {
-        let response = self.request(operation, query, body)?;
-        crate::account_reads::json_response(&response)?;
+        let (response, parsed) = self.request_interpreted(operation, query, body)?;
+        crate::account_reads::checked_response(response.status, parsed)?;
         Ok(response)
     }
 
+    #[allow(dead_code)]
     pub fn request(
         &self,
         operation: Operation,
         query: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> TransportResult {
+        self.request_interpreted(operation, query, body)
+            .map(|(response, _)| response)
+    }
+
+    fn request_interpreted(
+        &self,
+        operation: Operation,
+        query: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<(ApiResponse, Result<Value, &'static str>), &'static str> {
         if !matches!(
             operation,
             Operation::ProfileGet
@@ -360,9 +407,14 @@ where
         let result = send(&session);
         self.terminal(None)?;
         let mut response = result?;
-        self.terminal(crate::network::blocked(&response))?;
+        let mut parsed = parse_response_body(&response.body);
+        self.terminal(crate::network::blocked_with_body(
+            response.status,
+            parsed.as_ref().unwrap_or(&Value::Null),
+        ))?;
         if expired(
-            &response,
+            response.status,
+            &parsed,
             matches!(
                 operation,
                 Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
@@ -439,22 +491,39 @@ where
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let current = self.retry_session(&replacement)?;
-                let result = send(&current);
+                let result = self.retry_send(
+                    &replacement,
+                    matches!(
+                        operation,
+                        Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
+                    ),
+                    send,
+                );
                 self.terminal(None)?;
                 response = result?;
             } else {
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let current = self.retry_session(&replacement)?;
-                let result = send(&current);
+                let result = self.retry_send(
+                    &replacement,
+                    matches!(
+                        operation,
+                        Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
+                    ),
+                    send,
+                );
                 self.terminal(None)?;
                 response = result?;
             }
-            self.terminal(crate::network::blocked(&response))?;
+            parsed = parse_response_body(&response.body);
+            self.terminal(crate::network::blocked_with_body(
+                response.status,
+                parsed.as_ref().unwrap_or(&Value::Null),
+            ))?;
             if expired(
-                &response,
+                response.status,
+                &parsed,
                 matches!(
                     operation,
                     Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
@@ -464,7 +533,7 @@ where
             }
         }
         self.terminal(None)?;
-        Ok(response)
+        Ok((response, parsed))
     }
 }
 
@@ -734,6 +803,83 @@ mod tests {
     }
 
     #[test]
+    fn approved_write_retry_orders_logout_after_send() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        #[derive(Clone)]
+        struct Shared(Arc<Store>);
+        impl CredentialStore for Shared {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                self.0.load()
+            }
+            fn save(&self, generation: u64, value: &[u8]) -> Result<(), ()> {
+                self.0.save(generation, value)
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                self.0.delete()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Shared(Arc::new(Store::default()));
+        let session =
+            json!({"accessToken":"old-access","refreshToken":"old-refresh","deviceId":"device-a"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let client = AccountClient::new(dir.path(), store.clone(), |op, _, headers: HeaderMap, _| {
+            let body = match op {
+                Operation::PlaylistPatch if headers["x-jike-access-token"] == "old-access" => json!({"code":401}),
+                Operation::RefreshToken => json!({"x-jike-access-token":"new-access","x-jike-refresh-token":"new-refresh"}),
+                Operation::PlaylistPatch => { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "NETWORK_ERROR")?; json!({"data":{"kind":"ACK"}}) },
+                _ => panic!("unexpected operation"),
+            };
+            Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+        }).unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope
+                .spawn(|| client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec())));
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (attempt_tx, attempt_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let logout_dir = dir.path();
+            let logout_store = &store;
+            let logout = scope.spawn(move || {
+                attempt_tx.send(()).unwrap();
+                done_tx
+                    .send(coordination::logout(logout_dir, logout_store))
+                    .unwrap();
+            });
+            attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            release_tx.send(()).unwrap();
+            assert_eq!(writer.join().unwrap().unwrap().status, 200);
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap()
+            );
+            logout.join().unwrap();
+        });
+    }
+
+    #[test]
     fn replacement_after_refresh_is_not_replayed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Switching {
@@ -780,17 +926,17 @@ mod tests {
         let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
             calls.lock().unwrap().push(format!("{operation:?}"));
             let body = match operation {
-                Operation::EpisodeGet => json!({"code":401}),
+                Operation::PlaylistPatch => json!({"code":401}),
                 Operation::RefreshToken => json!({"x-jike-access-token":"new-access","x-jike-refresh-token":"new-refresh"}),
                 _ => panic!("unexpected operation"),
             };
             Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
         }).unwrap();
         assert!(matches!(
-            client.request(Operation::EpisodeGet, Some("episode-1"), None),
+            client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec())),
             Err("SESSION_CHANGED")
         ));
-        assert_eq!(*calls.lock().unwrap(), ["EpisodeGet", "RefreshToken"]);
+        assert_eq!(*calls.lock().unwrap(), ["PlaylistPatch", "RefreshToken"]);
     }
 
     #[test]

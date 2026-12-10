@@ -352,6 +352,10 @@ impl ApiClient {
 pub fn blocked(response: &ApiResponse) -> Option<&'static str> {
     let body: serde_json::Value =
         serde_json::from_slice(&response.body).unwrap_or(serde_json::Value::Null);
+    blocked_with_body(response.status, &body)
+}
+
+pub fn blocked_with_body(status: u16, body: &serde_json::Value) -> Option<&'static str> {
     let code = body.get("code").and_then(serde_json::Value::as_f64);
     if code == Some(1003.0) {
         return Some("CHALLENGE_REQUIRED");
@@ -371,7 +375,7 @@ pub fn blocked(response: &ApiResponse) -> Option<&'static str> {
     {
         return Some("CHALLENGE_REQUIRED");
     }
-    if response.status == 403 || code == Some(403.0) {
+    if status == 403 || code == Some(403.0) {
         return Some("FORBIDDEN");
     }
     None

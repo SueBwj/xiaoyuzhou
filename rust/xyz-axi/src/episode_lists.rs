@@ -60,8 +60,11 @@ fn row(
     {
         return Err("INVALID_RESPONSE");
     }
-    let nested = podcast.and_then(|v| v.get("pid")).and_then(Value::as_str);
-    let direct = obj.get("pid").and_then(Value::as_str);
+    fn nonempty(value: &Value) -> Option<&str> {
+        value.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let nested = podcast.and_then(|v| v.get("pid")).and_then(nonempty);
+    let direct = obj.get("pid").and_then(nonempty);
     if strict && nested.is_some() && direct.is_some() && nested != direct {
         return Err("INVALID_RESPONSE");
     }
@@ -110,6 +113,15 @@ fn row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approved_lists_fall_back_from_blank_direct_podcast_id() {
+        let episode = json!({"eid":"ep-a","title":"Episode","pid":"  ","podcast":{"pid":"show-a"}});
+        for strict in [true, false] {
+            let (result, _) = row(&episode, &["pid"], None, strict).unwrap();
+            assert_eq!(result["pid"], "show-a");
+        }
+    }
 
     #[test]
     fn approved_inbox_is_strict_and_recommendations_tolerate_optional_damage() {
@@ -198,14 +210,14 @@ where
             fields.join(",")
         ));
     }
-    if rows.is_empty() {
+    if rows.is_empty() && next.is_none() {
         notices.push("No subscription updates found".into());
     }
     if repeated {
         notices.push("Pagination stopped because the cursor repeated".into());
     }
     Ok(
-        json!({"source":"inbox","requested_limit":limit,"returned":rows.len(),"empty":rows.is_empty(),"description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()),"has_more":next.is_some(),"next_cursor":next,"stop_reason":if repeated { "cursor_loop" } else if next.is_some() { "more_available" } else { "complete" },"rows":rows,"help":notices}),
+        json!({"source":"inbox","refreshed":client.was_refreshed()?,"requested_limit":limit,"returned":rows.len(),"empty":rows.is_empty(),"description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()),"has_more":next.is_some(),"next_cursor":next,"stop_reason":if repeated { "cursor_loop" } else if next.is_some() { "more_available" } else { "complete" },"rows":rows,"help":notices}),
     )
 }
 
@@ -363,13 +375,13 @@ where
             "xyz-axi recommendations list --kind {kind} --max-pages {budget} --fields {} --cursor {token}", fields.join(",")
         ));
     }
-    if rows.is_empty() {
+    if rows.is_empty() && next.is_none() {
         notices.push("No recommendations found".into());
     }
     if stop == "cursor_loop" {
         notices.push("Pagination stopped because the cursor repeated".into());
     }
     Ok(
-        json!({"source":"recommendations", "kind":kind, "pages_fetched":pages, "stop_reason":stop, "next_cursor":next, "empty":rows.is_empty(), "has_more":next.is_some(), "description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()), "returned":rows.len(), "rows":rows, "help":notices}),
+        json!({"source":"recommendations", "refreshed":client.was_refreshed()?, "kind":kind, "pages_fetched":pages, "stop_reason":stop, "next_cursor":next, "empty":rows.is_empty(), "has_more":next.is_some(), "description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()), "returned":rows.len(), "rows":rows, "help":notices}),
     )
 }

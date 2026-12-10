@@ -202,6 +202,17 @@ fn checked_load<S: CredentialStore>(
     }
 }
 
+pub fn with_session<S: CredentialStore, R>(
+    directory: &Path,
+    store: &S,
+    action: impl FnOnce(Option<Vec<u8>>) -> R,
+) -> Result<R, RefreshError> {
+    let file = open_lock(directory)?;
+    file.lock().map_err(|_| RefreshError::Storage)?;
+    let state = read_state(directory)?;
+    Ok(action(checked_load(store, state)?))
+}
+
 pub fn load_session<S: CredentialStore>(
     directory: &Path,
     store: &S,

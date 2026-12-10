@@ -66,7 +66,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::path::Component;
+    use std::path::{Component, Prefix};
 
     #[repr(C)]
     struct UnicodeString {
@@ -104,6 +104,10 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
             ea_length: u32,
         ) -> i32;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
     const BACKUP_SEMANTICS: u32 = 0x02000000;
     const OPEN_REPARSE_POINT: u32 = 0x00200000;
     const REPARSE_ATTRIBUTE: u32 = 0x400;
@@ -116,13 +120,22 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     };
     let mut parts = absolute.components();
     let prefix = match parts.next() {
-        Some(Component::Prefix(p)) => p.as_os_str(),
+        Some(Component::Prefix(p)) => p,
         _ => return Err("Cannot open input file"),
     };
+    let drive = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return Err("Input must be on a local drive"),
+    };
+    let drive_root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    // Check the drive mapping before opening any component, including the root.
+    if !matches!(unsafe { GetDriveTypeW(drive_root.as_ptr()) }, 2 | 3 | 5 | 6) {
+        return Err("Input must be on a local drive");
+    }
     if parts.next() != Some(Component::RootDir) {
         return Err("Cannot open input file");
     }
-    let mut root = std::path::PathBuf::from(prefix);
+    let mut root = std::path::PathBuf::from(prefix.as_os_str());
     root.push("\\");
     let mut directory = std::fs::OpenOptions::new()
         .read(true)
@@ -212,6 +225,17 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
 mod windows_tests {
     use super::*;
     use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    #[test]
+    fn approved_snapshot_rejects_network_and_device_roots_before_opening() {
+        for path in [
+            r"\\example.invalid\share\history.json",
+            r"\\?\UNC\example.invalid\share\history.json",
+            r"\\.\PhysicalDrive0",
+        ] {
+            assert_eq!(read(Path::new(path)), Err("Input must be on a local drive"));
+        }
+    }
 
     #[test]
     fn approved_snapshot_input_rejects_reparse_points_and_oversized_files() {

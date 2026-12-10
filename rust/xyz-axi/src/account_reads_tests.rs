@@ -433,6 +433,48 @@ fn approved_inbox_reports_description_length_and_actionable_cursor() {
 }
 
 #[test]
+fn approved_inbox_reports_refresh_after_authentication_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session =
+        json!({"accessToken":"old-access","refreshToken":"old-refresh","deviceId":"device-a"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, _, headers: HeaderMap, _| {
+        let body = match operation {
+            Operation::InboxList if headers["x-jike-access-token"] == "old-access" => {
+                json!({"code":401})
+            }
+            Operation::RefreshToken => {
+                json!({"x-jike-access-token":"new-access","x-jike-refresh-token":"new-refresh"})
+            }
+            Operation::InboxList => json!({"data":[]}),
+            _ => panic!("unexpected operation"),
+        };
+        Ok(ApiResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    })
+    .unwrap();
+    let output = crate::episode_lists::inbox(&client, 20, None, &["eid"]).unwrap();
+    assert_eq!(output["refreshed"], true);
+    assert_eq!(output["empty"], true);
+}
+
+#[test]
 fn approved_recommendations_support_five_sources() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]

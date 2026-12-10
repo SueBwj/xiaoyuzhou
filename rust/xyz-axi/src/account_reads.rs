@@ -6,11 +6,22 @@ use crate::{
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+#[cfg(test)]
 pub fn json_response(response: &ApiResponse) -> Result<Value, &'static str> {
-    if !(200..300).contains(&response.status) {
+    checked_response(
+        response.status,
+        crate::account::parse_response_body(&response.body),
+    )
+}
+
+pub fn checked_response(
+    status: u16,
+    parsed: Result<Value, &'static str>,
+) -> Result<Value, &'static str> {
+    if !(200..300).contains(&status) {
         return Err("REQUEST_FAILED");
     }
-    let value: Value = serde_json::from_slice(&response.body).map_err(|_| "INVALID_RESPONSE")?;
+    let value = parsed?;
     if !value.is_object() {
         return Err("INVALID_RESPONSE");
     }

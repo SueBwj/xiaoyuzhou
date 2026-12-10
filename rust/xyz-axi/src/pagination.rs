@@ -44,9 +44,6 @@ where
             Some(Value::String(value)) if value.trim().is_empty() => None,
             Some(value) => Some(value.clone()),
         };
-        if items.is_empty() && next.is_some() {
-            return Err("EMPTY_PAGE_WITH_CURSOR");
-        }
         entries.extend(items.iter().cloned());
         let Some(next) = next else {
             return Ok(Pages {
@@ -82,6 +79,24 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn approved_recommendations_continue_after_empty_page() {
+        let mut calls = 0;
+        let pages = collect(None, 2, |cursor| {
+            calls += 1;
+            if cursor.is_none() {
+                Ok(json!({"data":[],"loadMoreKey":"page-two"}))
+            } else {
+                assert_eq!(cursor, Some(&json!("page-two")));
+                Ok(json!({"data":[{"eid":"ep-a"}]}))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(pages.entries, [json!({"eid":"ep-a"})]);
+        assert_eq!(pages.stop, "complete");
+    }
 
     #[test]
     fn approved_recommendations_stop_cursor_loop_without_extra_request() {
