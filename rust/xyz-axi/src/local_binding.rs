@@ -206,7 +206,7 @@ pub fn resolve(registry: &Path, record: &Path, cwd: &Path, trust: &impl Trust) -
     resolve_with_platform(registry, record, cwd, trust, !cfg!(windows))
 }
 
-pub(crate) fn resolve_with_platform(
+fn resolve_with_platform(
     registry: &Path,
     record: &Path,
     cwd: &Path,
@@ -237,3 +237,7 @@ pub(crate) fn resolve_with_platform(
     }
     Some(executable)
 }
+
+#[cfg(test)]
+#[path = "local_binding_tests.rs"]
+mod tests;

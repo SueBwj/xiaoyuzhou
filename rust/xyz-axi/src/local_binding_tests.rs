@@ -1,4 +1,4 @@
-use super::local_binding::{DisabledTrust, Trust, register, resolve, resolve_with_platform};
+use super::{DisabledTrust, Trust, register, resolve, resolve_with_platform};
 use std::{
     cell::Cell,
     fs,
