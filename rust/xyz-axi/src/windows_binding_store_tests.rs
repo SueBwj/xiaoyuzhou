@@ -100,6 +100,12 @@ fn private_registry_locks_and_reads_on_the_native_filesystem() {
     assert_eq!(store.read_record(OsStr::new(name)).unwrap(), None);
     let lock = store.lock().unwrap();
     assert!(registry.join("binding.lock").is_file());
+    let contender = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(registry.join("binding.lock"))
+        .unwrap();
+    assert!(contender.try_lock().is_err());
     fs::write(registry.join(name), b"{\"version\":1}\n").unwrap();
     scratch.set_acl(&registry.join(name), "(A;;GR;;;WD)");
     assert_eq!(
@@ -107,6 +113,9 @@ fn private_registry_locks_and_reads_on_the_native_filesystem() {
         Some(b"{\"version\":1}\n".as_slice())
     );
     drop(lock);
+    contender.try_lock().unwrap();
+    contender.unlock().unwrap();
+    drop(contender);
     drop(store.lock().unwrap());
     let renamed = registry.with_file_name("renamed registry");
     assert!(fs::rename(&registry, &renamed).is_err());
