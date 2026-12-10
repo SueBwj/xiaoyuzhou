@@ -70,3 +70,12 @@ fn synthetic_session_hook_invokes_context_command() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"synthetic home context\n");
 }
+
+#[test]
+fn uninstall_keeps_unrelated_group_metadata() {
+    let original = json!({"hooks":{"SessionStart":[{"matcher":"", "custom":"keep", "hooks":[{"type":"command", "command":"xyz-axi --xyz-axi-ambient-context"}]}]}});
+    let (updated, changed) = hooks::edit_json(&original, Action::Uninstall, "").unwrap();
+    assert!(changed);
+    assert_eq!(updated["hooks"]["SessionStart"][0]["custom"], "keep");
+    assert_eq!(updated["hooks"]["SessionStart"][0]["hooks"], json!([]));
+}

@@ -43,6 +43,9 @@ pub fn edit_json(
     let mut found = false;
     let mut remove_groups = Vec::new();
     for group in groups.iter_mut() {
+        let removable_group = group
+            .as_object()
+            .is_some_and(|object| object.keys().all(|key| key == "matcher" || key == "hooks"));
         let entries = group
             .get_mut("hooks")
             .and_then(Value::as_array_mut)
@@ -53,7 +56,7 @@ pub fn edit_json(
         }
         let previous_len = entries.len();
         entries.retain(|entry| !managed_hook(entry));
-        remove_groups.push(previous_len != entries.len() && entries.is_empty());
+        remove_groups.push(previous_len != entries.len() && entries.is_empty() && removable_group);
     }
     if matches!(action, Action::Status) {
         return Ok((result, found));
