@@ -1,7 +1,7 @@
 # Capability ledger for xyz-axi (history-stats-queue, inbox-recommendations, and cloud-writes).
 review_date: 2026-12-09
 live_public: not_run
-live_account_read: passed_xiao58
+live_account_read: partial
 live_account_write: not_run
 capabilities:
   offline_home_help_version:
@@ -17,7 +17,7 @@ capabilities:
     evidence: reference_implementation
     status: enabled
     scope: POST /v1/episode-played/list-history, POST /v1/playback-progress/list (<=20/batch), GET /v1/user-stats/get, POST /v1/playlist/pull, GET /v1/episode/get
-    live_verification: passed_xiao58
+    live_verification: passed
   account_queue_and_progress_writes:
     evidence: reference_implementation
     status: enabled
