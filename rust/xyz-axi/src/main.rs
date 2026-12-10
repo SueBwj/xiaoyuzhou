@@ -257,12 +257,20 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             let codex = std::env::var_os("CODEX_HOME")
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from);
+            let opencode = std::env::var_os("OPENCODE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
             let paths = hooks::config_paths(
                 std::path::Path::new(&home),
                 &project,
                 scope == "project",
                 claude.as_deref(),
                 codex.as_deref(),
+                opencode.as_deref(),
+                xdg.as_deref(),
             );
             hook_files::execute(action, &paths, &executable)
         })();

@@ -11,6 +11,8 @@ fn explicit_hooks_commands_only_change_scratch_configuration() {
             .env("USERPROFILE", home.path())
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
             .current_dir(project.path())
             .output()
             .unwrap()
@@ -82,6 +84,8 @@ fn user_scope_uses_client_environment_directories() {
             .env("USERPROFILE", home.path())
             .env("CLAUDE_CONFIG_DIR", claude.path())
             .env("CODEX_HOME", codex.path())
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
             .current_dir(project.path())
             .output()
             .unwrap()
@@ -101,4 +105,44 @@ fn user_scope_uses_client_environment_directories() {
     assert_eq!(value["claude_installed"], true);
     assert_eq!(value["codex_installed"], true);
     assert!(run("uninstall").status.success());
+}
+
+#[test]
+fn opencode_user_scope_respects_explicit_and_xdg_directories() {
+    for explicit in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let opencode = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let run = |action: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_xyz-axi"));
+            command
+                .args([
+                    "setup", "hooks", action, "--scope", "user", "--format", "json",
+                ])
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .env("XDG_CONFIG_HOME", xdg.path())
+                .current_dir(project.path());
+            if explicit {
+                command.env("OPENCODE_CONFIG_DIR", opencode.path());
+            } else {
+                command.env_remove("OPENCODE_CONFIG_DIR");
+            }
+            command.output().unwrap()
+        };
+        let file = if explicit {
+            opencode.path().join("plugins/axi-xyz-axi.js")
+        } else {
+            xdg.path().join("opencode/plugins/axi-xyz-axi.js")
+        };
+        assert!(run("install").status.success());
+        assert!(file.is_file());
+        let status: serde_json::Value = serde_json::from_slice(&run("status").stdout).unwrap();
+        assert_eq!(status["opencode_installed"], true);
+        assert!(run("uninstall").status.success());
+        assert!(!file.exists());
+    }
 }

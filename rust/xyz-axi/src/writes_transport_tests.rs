@@ -131,3 +131,41 @@ fn conflict_with_ack_stops_without_retry_but_empty_conflict_can_retry() {
     );
     assert_eq!(count, 3);
 }
+
+#[test]
+fn conflict_retry_requires_consistent_service_signals() {
+    for (body, retry) in [
+        (json!({"code":409,"message":"Conflict"}), true),
+        (json!({"data":{"kind":"FIX"}}), true),
+        (json!({"code":500,"data":{"kind":"FIX"}}), false),
+        (
+            json!({"code":409,"success":true,"data":{"kind":"FIX"}}),
+            false,
+        ),
+        (json!({"code":409,"data":{"kind":"ACK"}}), false),
+    ] {
+        let mut count = 0;
+        let mut client = AccountTransport(|operation, _: Option<&str>, _: Option<Vec<u8>>| {
+            count += 1;
+            match (count, operation) {
+                (1, Operation::PlaylistPull) => {
+                    Ok(response(200, json!({"data":{"list":[],"sha":"one"}})))
+                }
+                (2, Operation::PlaylistPatch) => Ok(response(409, body.clone())),
+                (3, Operation::PlaylistPull) => Ok(response(
+                    200,
+                    json!({"data":{"list":["episode-1"],"sha":"two"}}),
+                )),
+                _ => panic!("unexpected request"),
+            }
+        });
+        let result = writes::queue(&mut client, "add", "episode-1");
+        if retry {
+            assert_eq!(result.unwrap()["status"], "noop");
+            assert_eq!(count, 3);
+        } else {
+            assert_eq!(result.unwrap_err(), "MUTATION_UNCONFIRMED");
+            assert_eq!(count, 2);
+        }
+    }
+}

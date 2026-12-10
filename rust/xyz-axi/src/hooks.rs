@@ -135,6 +135,19 @@ pub fn edit_codex_config(input: &str) -> Result<(String, bool), &'static str> {
     if doc.get("features").is_none() {
         doc["features"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
+    if let Some(table) = doc["features"].as_inline_table_mut() {
+        if table.get("hooks").and_then(toml_edit::Value::as_bool) == Some(true) {
+            return Ok((input.to_owned(), false));
+        }
+        if table
+            .get("hooks")
+            .is_some_and(|item| item.as_bool().is_none())
+        {
+            return Err("INVALID_CONFIG");
+        }
+        table.insert("hooks", toml_edit::Value::from(true));
+        return Ok((doc.to_string(), true));
+    }
     let table = doc["features"].as_table_mut().ok_or("INVALID_CONFIG")?;
     if table.get("hooks").and_then(toml_edit::Item::as_bool) == Some(true) {
         return Ok((input.to_owned(), false));
@@ -202,6 +215,8 @@ pub fn config_paths(
     project_scope: bool,
     claude_home: Option<&Path>,
     codex_home: Option<&Path>,
+    opencode_home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
 ) -> [PathBuf; 4] {
     let claude = claude_home
         .map(Path::to_path_buf)
@@ -212,7 +227,15 @@ pub fn config_paths(
     let plugin = if project_scope {
         project.join(".opencode/plugins")
     } else {
-        home.join(".config/opencode/plugins")
+        opencode_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                xdg_config_home
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("opencode")
+            })
+            .join("plugins")
     };
     [
         if project_scope {

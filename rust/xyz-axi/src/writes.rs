@@ -209,9 +209,25 @@ pub fn queue<T: Transport>(
                 .pointer("/data/kind")
                 .and_then(Value::as_str)
                 .map(str::trim);
+            let code = response.body.get("code");
+            let compatible_code = code.is_none() || code.and_then(Value::as_f64) == Some(409.0);
+            let explicitly_conflicted = code.and_then(Value::as_f64) == Some(409.0)
+                || matches!(kind, Some("FIX" | "REJECT"));
+            let compatible_kind = match response.body.get("data") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(data)) if data.is_empty() => true,
+                Some(Value::Object(_)) => matches!(kind, Some("FIX" | "REJECT")),
+                _ => false,
+            };
             if response.body.is_null()
                 || response.body.as_object().is_some_and(|v| v.is_empty())
-                || matches!(kind, Some("FIX" | "REJECT"))
+                || (compatible_code
+                    && compatible_kind
+                    && explicitly_conflicted
+                    && matches!(
+                        response.body.get("success"),
+                        None | Some(Value::Bool(false))
+                    ))
             {
                 continue;
             }
