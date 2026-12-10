@@ -11,6 +11,7 @@ fn token(headers: &HeaderMap, body: &Value, name: &str) -> Result<String, ()> {
     ]
     .into_iter()
     .flatten()
+    .filter(|value| !value.is_null())
     .map(|value| value.as_str().ok_or(()));
     for value in header_values.chain(body_values) {
         let value = value?.trim();
@@ -28,6 +29,21 @@ fn token(headers: &HeaderMap, body: &Value, name: &str) -> Result<String, ()> {
     candidate.ok_or(())
 }
 
+pub fn has_candidates(headers: &HeaderMap, body: &Value) -> bool {
+    ["x-jike-access-token", "x-jike-refresh-token"]
+        .iter()
+        .any(|name| {
+            headers.contains_key(*name)
+                || [
+                    body.get(*name),
+                    body.get("data").and_then(|data| data.get(*name)),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_null())
+        })
+}
+
 pub fn pair(headers: &HeaderMap, body: &Value) -> Result<(String, String), ()> {
     Ok((
         token(headers, body, "x-jike-access-token")?,
@@ -39,7 +55,6 @@ pub fn pair(headers: &HeaderMap, body: &Value) -> Result<(String, String), ()> {
 mod tests {
     use super::*;
     use serde_json::json;
-    // The approved CLI contract keeps the existing QR login rule that conflicting token candidates are rejected.
     #[test]
     fn conflicting_response_tokens_are_rejected() {
         let mut headers = HeaderMap::new();

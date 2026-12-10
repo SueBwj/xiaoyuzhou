@@ -1,7 +1,6 @@
 use crate::toon::render;
 use serde_json::json;
 
-// The approved CLI contract requires TOON and JSON representations of episode data to agree.
 #[test]
 fn episode_rows_are_rendered_as_a_table() {
     let value = json!({"rows": [{"eid": "ep-a", "title": "First episode"}, {"eid": "ep-b", "title": "A show"}]});

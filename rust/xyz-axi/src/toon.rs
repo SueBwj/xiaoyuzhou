@@ -1,7 +1,6 @@
 use serde_json::{Map, Value};
 
 fn text(value: &str) -> String {
-    // Recognize numeric-looking strings while scanning for TOON delimiters.
     #[derive(Clone, Copy)]
     enum Number {
         Start,
@@ -21,23 +20,31 @@ fn text(value: &str) -> String {
         || matches!(bytes.first(), Some(b' ' | b'-' | b'#'))
         || bytes.last() == Some(&b' ')
         || matches!(value, "true" | "false" | "null");
-    let mut escaped = Vec::with_capacity(bytes.len() + 2);
-    escaped.push(b'"');
-    for byte in bytes {
+    let mut escaped: Option<Vec<u8>> = None;
+    for (index, byte) in bytes.iter().enumerate() {
         quoted |= *byte < 32 || b":\"\\[]{},".contains(byte);
-        match *byte {
-            b'"' => escaped.extend_from_slice(b"\\\""),
-            b'\\' => escaped.extend_from_slice(b"\\\\"),
-            b'\n' => escaped.extend_from_slice(b"\\n"),
-            b'\r' => escaped.extend_from_slice(b"\\r"),
-            b'\t' => escaped.extend_from_slice(b"\\t"),
-            0..=31 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                escaped.extend_from_slice(b"\\u00");
-                escaped.push(HEX[(byte >> 4) as usize]);
-                escaped.push(HEX[(byte & 15) as usize]);
+        if matches!(*byte, b'"' | b'\\' | 0..=31) {
+            let buffer = escaped.get_or_insert_with(|| {
+                let mut buffer = Vec::with_capacity(bytes.len() + 2);
+                buffer.push(b'"');
+                buffer.extend_from_slice(&bytes[..index]);
+                buffer
+            });
+            match *byte {
+                b'"' => buffer.extend_from_slice(b"\\\""),
+                b'\\' => buffer.extend_from_slice(b"\\\\"),
+                b'\n' => buffer.extend_from_slice(b"\\n"),
+                b'\r' => buffer.extend_from_slice(b"\\r"),
+                b'\t' => buffer.extend_from_slice(b"\\t"),
+                _ => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    buffer.extend_from_slice(b"\\u00");
+                    buffer.push(HEX[(byte >> 4) as usize]);
+                    buffer.push(HEX[(byte & 15) as usize]);
+                }
             }
-            _ => escaped.push(*byte),
+        } else if let Some(buffer) = &mut escaped {
+            buffer.push(*byte);
         }
         number = match (number, *byte) {
             (Start, b'+' | b'-') => Sign,
@@ -51,9 +58,11 @@ fn text(value: &str) -> String {
         };
     }
     quoted |= matches!(number, Integer | Fraction | ExponentDigits);
-    if quoted {
+    if let Some(mut escaped) = escaped {
         escaped.push(b'"');
         String::from_utf8(escaped).expect("escaped UTF-8")
+    } else if quoted {
+        format!("\"{value}\"")
     } else {
         value.to_owned()
     }
@@ -112,30 +121,7 @@ fn format_number(value: f64) -> String {
         let exponent: i32 = exponent.parse().expect("number exponent");
         return format!("{mantissa}e{exponent:+}");
     }
-    let Some((mantissa, exp)) = raw.split_once('e') else {
-        return raw.strip_suffix(".0").unwrap_or(&raw).to_owned();
-    };
-    let exponent: i32 = exp.parse().expect("number exponent");
-    let negative = mantissa.starts_with('-');
-    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
-    let point = unsigned.find('.').unwrap_or(unsigned.len()) as i32 + exponent;
-    let digits = unsigned.replace('.', "");
-    let expanded = if point <= 0 {
-        format!("0.{}{}", "0".repeat((-point) as usize), digits)
-    } else if point as usize >= digits.len() {
-        format!("{}{}", digits, "0".repeat(point as usize - digits.len()))
-    } else {
-        format!(
-            "{}.{}",
-            &digits[..point as usize],
-            &digits[point as usize..]
-        )
-    };
-    if negative {
-        format!("-{expanded}")
-    } else {
-        expanded
-    }
+    raw.strip_suffix(".0").unwrap_or(&raw).to_owned()
 }
 
 #[derive(Clone)]

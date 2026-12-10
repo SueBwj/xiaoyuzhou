@@ -119,7 +119,6 @@ mod native {
         use core_foundation::boolean::CFBoolean;
         use security_framework_sys::item::kSecAttrSynchronizable;
 
-        // The approved CLI contract requires local-only Keychain attributes without accessing a real item.
         #[test]
         fn keychain_request_disables_sync_and_uses_device_only_accessibility() {
             let key = unsafe { CFString::wrap_under_get_rule(kSecAttrSynchronizable) };

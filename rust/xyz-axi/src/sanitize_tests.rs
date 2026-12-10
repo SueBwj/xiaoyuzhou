@@ -1,6 +1,5 @@
 use crate::sanitize::plain_text;
 
-// The approved CLI contract requires a UTF-8 preflight without changing normal transcript text.
 #[test]
 fn preserves_plain_multilingual_transcript() {
     assert_eq!(

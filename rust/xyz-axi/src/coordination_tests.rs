@@ -15,7 +15,6 @@ impl CredentialStore for SyntheticStore {
     }
 }
 
-// The approved CLI contract: a failed refresh claim must prevent a second refresh for that generation.
 #[test]
 fn failed_refresh_keeps_a_durable_claim() {
     let temp = tempfile::tempdir().unwrap();
@@ -75,7 +74,6 @@ fn refresh_worker() {
     assert_eq!(result.unwrap().0, 6);
 }
 
-// The approved CLI contract requires concurrent processes to refresh a generation at most once.
 #[test]
 fn processes_share_the_refresh_claim() {
     let temp = tempfile::tempdir().unwrap();
@@ -127,7 +125,6 @@ impl CredentialStore for SessionStore {
     }
 }
 
-// The approved CLI contract requires explicit replacement and rejects login commits after logout.
 #[test]
 fn logout_invalidates_an_inflight_login() {
     let temp = tempfile::tempdir().unwrap();
@@ -171,9 +168,8 @@ impl CredentialStore for SaveFailure<'_> {
     }
 }
 
-// The approved CLI contract requires failed credential writes to fail closed instead of reporting success.
 #[test]
-fn failed_replacement_requires_local_recovery() {
+fn failed_replacement_preserves_session_and_divergence_requires_logout() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     #[cfg(unix)]
@@ -188,12 +184,50 @@ fn failed_replacement_requires_local_recovery() {
         Err(RefreshError::Storage)
     );
     assert_eq!(
+        crate::coordination::load_session(root, &store).unwrap(),
+        (1, Some(b"synthetic-original".to_vec()))
+    );
+    store.save(2, b"synthetic-diverged").unwrap();
+    assert_eq!(
         crate::coordination::snapshot(root, &store),
         Err(RefreshError::Storage)
     );
     assert!(crate::coordination::logout(root, &store).unwrap());
     assert_eq!(
         crate::coordination::snapshot(root, &store).unwrap(),
-        (3, false)
+        (2, false)
+    );
+}
+
+struct DeleteFailure<'a>(&'a SessionStore);
+impl CredentialStore for DeleteFailure<'_> {
+    fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+        self.0.load()
+    }
+    fn save(&self, generation: u64, value: &[u8]) -> Result<(), ()> {
+        self.0.save(generation, value)
+    }
+    fn delete(&self) -> Result<bool, ()> {
+        Err(())
+    }
+}
+
+#[test]
+fn failed_logout_preserves_existing_session() {
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = SessionStore::default();
+    crate::coordination::commit(temp.path(), &store, 0, false, b"synthetic-original").unwrap();
+    assert_eq!(
+        crate::coordination::logout(temp.path(), &DeleteFailure(&store)),
+        Err(RefreshError::Storage)
+    );
+    assert_eq!(
+        crate::coordination::load_session(temp.path(), &store).unwrap(),
+        (1, Some(b"synthetic-original".to_vec()))
     );
 }

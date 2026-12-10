@@ -163,8 +163,13 @@ pub fn live_login(replace: bool) -> Result<(), &'static str> {
         || started.elapsed(),
         std::thread::sleep,
         |payload| {
-            coordination::commit(&directory, &store, revision, replace, payload)
-                .map_err(|_| "CREDENTIAL_SAVE_FAILED")
+            coordination::commit(&directory, &store, revision, replace, payload).map_err(|error| {
+                match error {
+                    coordination::RefreshError::Stale => "SESSION_CHANGED",
+                    coordination::RefreshError::Existing => "SESSION_EXISTS",
+                    _ => "CREDENTIAL_SAVE_FAILED",
+                }
+            })
         },
     )
 }
@@ -232,7 +237,6 @@ mod tests {
             "synthetic-device"
         }
     }
-    // The approved CLI contract preserves the bounded official QR login deadline.
     #[test]
     fn expired_ticket_never_commits() {
         let time = std::cell::Cell::new(Duration::ZERO);
@@ -250,7 +254,6 @@ mod tests {
         assert_eq!(result, Err("QR_EXPIRED"));
         assert!(!committed);
     }
-    // The approved CLI contract retains the QR login identity cross-check before committing credentials.
     #[test]
     fn identity_mismatch_cannot_commit_a_session() {
         let time = std::cell::Cell::new(Duration::ZERO);

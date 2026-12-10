@@ -168,7 +168,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..=127).contains(&b))
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)))
+        || (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)))
         || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
         || (a == 203 && b == 0 && c == 113))
 }
@@ -215,6 +215,24 @@ pub(crate) fn cdn_url(raw: &str) -> Result<Url, &'static str> {
         || url.fragment().is_some()
     {
         return Err("invalid CDN URL");
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if !public_address(ip.into()) => {
+            return Err("non-public address");
+        }
+        Some(url::Host::Ipv6(ip)) if !public_address(ip.into()) => {
+            return Err("non-public address");
+        }
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if ["localhost", "local", "internal", "localhost.localdomain"]
+                .iter()
+                .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+            {
+                return Err("non-public address");
+            }
+        }
+        _ => {}
     }
     Ok(url)
 }
@@ -362,7 +380,6 @@ pub fn blocked(response: &ApiResponse) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The approved CLI contract requires an uncredentialed CDN client that does not follow redirects.
     #[test]
     fn cdn_does_not_send_credentials_or_follow_redirect() {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -424,7 +441,6 @@ mod tests {
         );
     }
 
-    // The approved CLI contract rejects mixed public and private DNS results to prevent address substitution.
     #[test]
     fn mixed_dns_answers_are_rejected() {
         let public = "1.1.1.1:443".parse().unwrap();
@@ -434,7 +450,6 @@ mod tests {
         assert!(validate_addresses(&[]).is_err());
     }
 
-    // The approved CLI contract keeps the existing transcript 10 MiB limit, including streamed bodies without a length.
     #[test]
     fn streamed_transcript_limit_is_enforced() {
         let mut bytes = b"[]".to_vec();

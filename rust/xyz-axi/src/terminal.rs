@@ -85,7 +85,6 @@ pub fn show_qr(payload: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
-    // The approved CLI contract requires a scannable QR login without using a real account.
     #[test]
     fn terminal_qr_decodes_to_the_original_ticket() {
         let ticket = "https://www.xiaoyuzhoufm.com/login/qr?ticket=offline-example";

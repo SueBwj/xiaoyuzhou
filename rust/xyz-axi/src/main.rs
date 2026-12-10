@@ -1,19 +1,14 @@
-#[allow(dead_code)]
 mod account;
 mod auth;
-#[allow(dead_code)]
 mod coordination;
 #[cfg(test)]
 mod coordination_tests;
-#[allow(dead_code)]
 mod credentials;
 #[allow(dead_code)]
 mod network;
 #[cfg(test)]
 mod network_tests;
-#[allow(dead_code)]
 mod qr_live;
-#[allow(dead_code)]
 mod qr_protocol;
 #[cfg(test)]
 mod qr_tests;
@@ -21,9 +16,7 @@ mod qr_tests;
 mod sanitize;
 #[cfg(test)]
 mod sanitize_tests;
-#[allow(dead_code)]
 mod terminal;
-#[allow(dead_code)]
 mod tokens;
 mod toon;
 #[cfg(test)]
@@ -116,6 +109,30 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             index += 1;
         }
     }
+    if remaining.len() == 1 && matches!(remaining[0], "-v" | "-V" | "--version") {
+        return (format!("{}\n", env!("CARGO_PKG_VERSION")), 0);
+    }
+    if remaining == ["auth"] {
+        return error(
+            "Missing authentication subcommand".into(),
+            "Valid commands: login, status, logout. Use xyz-axi auth --help",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        );
+    }
+    if remaining.starts_with(&["auth", "login"])
+        && remaining.contains(&"--offline")
+        && remaining.contains(&"--replace")
+    {
+        return error(
+            "--offline and --replace cannot be combined".into(),
+            "Use xyz-axi auth login --offline or xyz-axi auth login --replace",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        );
+    }
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
             "description": "Xiaoyuzhou command line interface",
@@ -191,6 +208,10 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                             "CHALLENGE_REQUIRED" => {
                                 "Complete verification in the official app, then run xyz-axi auth login"
                             }
+                            "FORBIDDEN" => {
+                                "Check account access in the official app before retrying"
+                            }
+                            "SESSION_CHANGED" => "Run xyz-axi auth status before retrying login",
                             _ => "Run xyz-axi auth login to try again",
                         };
                         return error(
@@ -210,10 +231,15 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             Err(code) => {
                 return error(
                     "Authentication status could not be verified".into(),
-                    if code == "CREDENTIAL_UNREADABLE" {
-                        "Check the system credential store; if the session is inconsistent, run xyz-axi auth logout"
-                    } else {
-                        "Run xyz-axi auth login --replace to restore the session"
+                    match code {
+                        "CHALLENGE_REQUIRED" => {
+                            "Complete verification in the official app, then run xyz-axi auth status"
+                        }
+                        "FORBIDDEN" => "Check account access in the official app before retrying",
+                        "CREDENTIAL_UNREADABLE" | "CREDENTIAL_SAVE_FAILED" => {
+                            "Check the system credential store; if the session is inconsistent, run xyz-axi auth logout"
+                        }
+                        _ => "Run xyz-axi auth login --replace to restore the session",
                     },
                     format,
                     code,
@@ -246,7 +272,9 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                 ["auth", "login", options @ ..] => {
                     let mut seen = Vec::new();
                     options.iter().copied().find(|option| {
-                        if !["--offline", "--replace"].contains(option) || seen.contains(option) {
+                        if !["--offline", "--replace", "--help", "-h"].contains(option)
+                            || seen.contains(option)
+                        {
                             true
                         } else {
                             seen.push(*option);
@@ -254,14 +282,37 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                         }
                     })
                 }
-                ["auth", "status" | "logout", extra @ ..] => extra.first().copied(),
+                ["auth", "status" | "logout", extra @ ..] => extra
+                    .iter()
+                    .copied()
+                    .find(|arg| !["--help", "-h"].contains(arg))
+                    .or_else(|| extra.first().copied()),
+                ["auth", "--help" | "-h", extra @ ..] => extra.first().copied(),
                 ["auth", command, ..] => Some(*command),
+                ["--help" | "-h", extra @ ..] => extra.first().copied(),
                 [command, ..] => Some(*command),
                 [] => None,
             }
             .unwrap_or("auth");
             return error(
-                format!("Unknown or unsupported argument: {offending}"),
+                if remaining.starts_with(&["auth", "login"])
+                    || remaining.starts_with(&["auth", "status"])
+                    || remaining.starts_with(&["auth", "logout"])
+                {
+                    if offending.starts_with('-') {
+                        format!(
+                            "Unknown or unsupported argument: {}",
+                            offending.split('=').next().unwrap_or("--")
+                        )
+                    } else {
+                        "Unexpected argument to authentication command".into()
+                    }
+                } else {
+                    format!(
+                        "Unknown or unsupported argument: {}",
+                        offending.split('=').next().unwrap_or("--")
+                    )
+                },
                 allowed,
                 format,
                 "VALIDATION_ERROR",
@@ -322,7 +373,6 @@ mod cli_tests {
         parts.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    // The approved CLI contract: logout is local only, and session replacement is explicit rather than interactive.
     #[test]
     fn replacement_and_logout_are_structured() {
         let mut auth = MemoryAuth { active: true };

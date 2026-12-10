@@ -128,7 +128,8 @@ pub fn poll(response: &ApiResponse, ticket_id: &str) -> Result<Poll, &'static st
                 if data
                     .get("status")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("USED")) =>
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("USED"))
+                    && !crate::tokens::has_candidates(&response.headers, &root) =>
             {
                 Ok(Poll::Used)
             }

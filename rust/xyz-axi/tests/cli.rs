@@ -7,7 +7,6 @@ fn cli(args: &[&str]) -> Output {
         .expect("run xyz-axi")
 }
 
-// The approved CLI contract: version flags must work without credential or network setup.
 #[test]
 fn version_aliases() {
     for flag in ["-v", "-V", "--version"] {
@@ -18,7 +17,6 @@ fn version_aliases() {
     }
 }
 
-// The approved CLI contract: structured errors name unknown flags and show valid alternatives.
 #[test]
 fn unknown_flag_is_recoverable_in_json() {
     let output = cli(&["auth", "--oops", "--format", "json"]);
@@ -30,7 +28,6 @@ fn unknown_flag_is_recoverable_in_json() {
     assert!(value["help"].as_str().unwrap().contains("--format"));
 }
 
-// The approved CLI contract: real login must reject non-interactive terminals.
 #[test]
 fn login_requires_a_terminal() {
     let output = cli(&["auth", "login", "--format", "json"]);
@@ -45,7 +42,6 @@ fn login_requires_a_terminal() {
     );
 }
 
-// The approved CLI contract: the synthetic login exists only for this invocation.
 #[test]
 fn offline_login_reports_invocation_scope() {
     let output = cli(&["auth", "login", "--offline", "--format", "json"]);
@@ -56,7 +52,6 @@ fn offline_login_reports_invocation_scope() {
     assert_eq!(value["status"], "session_established");
 }
 
-// The approved CLI contract: a downstream process closing stdout is not a command failure.
 #[cfg(unix)]
 #[test]
 fn closed_stdout_is_success() {
@@ -75,7 +70,6 @@ fn closed_stdout_is_success() {
     assert!(status.success());
 }
 
-// The approved CLI contract: invalid arguments return a structured validation error on stdout.
 #[cfg(unix)]
 #[test]
 fn non_utf8_argument_is_structured_error() {
@@ -91,7 +85,6 @@ fn non_utf8_argument_is_structured_error() {
     assert!(stdout.contains("xyz-axi --help"));
 }
 
-// The existing CLI contract rejects duplicate --format flags using TOON errors.
 #[test]
 fn duplicate_format_is_rejected_in_toon() {
     let output = cli(&["--format", "json", "--format", "toon"]);
@@ -101,7 +94,6 @@ fn duplicate_format_is_rejected_in_toon() {
     assert!(text.contains("--format may be specified only once"));
 }
 
-// The approved CLI contract identifies the actual invalid argument after valid flags.
 #[test]
 fn unknown_flag_after_valid_login_flag_is_named() {
     let output = cli(&[
@@ -116,4 +108,47 @@ fn unknown_flag_after_valid_login_flag_is_named() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["error"], "Unknown or unsupported argument: --surprise");
     assert!(json["help"].as_str().unwrap().contains("--replace"));
+}
+
+#[test]
+fn authentication_errors_do_not_echo_secret_values() {
+    for args in [
+        vec![
+            "auth",
+            "login",
+            "--access-token=secret-token",
+            "--format",
+            "json",
+        ],
+        vec!["auth", "status", "secret-token", "--format", "json"],
+    ] {
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            !String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("secret-token")
+        );
+    }
+}
+
+#[test]
+fn version_and_invalid_combinations_are_consistent() {
+    for flag in ["--version", "-v", "-V"] {
+        let output = cli(&[flag, "--format", "json"]);
+        assert_eq!(output.stdout, b"1.0.0\n");
+        assert!(output.status.success());
+    }
+    for args in [
+        vec!["auth"],
+        vec!["auth", "login", "--offline", "--replace"],
+        vec!["--help", "--wrong"],
+    ] {
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(2));
+        let text = String::from_utf8(output.stdout).unwrap();
+        if args.contains(&"--wrong") {
+            assert!(text.contains("--wrong"));
+        }
+    }
 }

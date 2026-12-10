@@ -1,7 +1,6 @@
 use crate::network::{Operation, cdn_url, public_address};
 use std::net::IpAddr;
 
-// The approved CLI contract requires the existing 18 endpoint methods, hosts and paths.
 #[test]
 fn approved_api_endpoints_are_closed() {
     let cases = [
@@ -120,7 +119,6 @@ fn approved_api_endpoints_are_closed() {
     }
 }
 
-// The approved CLI contract requires validated query parameters rather than raw URL construction.
 #[test]
 fn episode_endpoint_rejects_query_injection() {
     let url = Operation::EpisodeGet.url(Some("ep-a_1")).unwrap();
@@ -133,7 +131,6 @@ fn episode_endpoint_rejects_query_injection() {
     assert!(Operation::ProfileGet.url(Some("extra")).is_err());
 }
 
-// The approved CLI contract requires private and reserved IPv4 and IPv6 addresses to be blocked.
 #[test]
 fn public_address_filter_blocks_private_ranges() {
     for ip in [
@@ -156,7 +153,6 @@ fn public_address_filter_blocks_private_ranges() {
     }
 }
 
-// The approved CLI contract requires a separate HTTPS-only, credential-free CDN client.
 #[test]
 fn cdn_url_rejects_userinfo_port_and_fragment() {
     assert!(cdn_url("https://cdn.example.org/transcript.json").is_ok());
@@ -170,4 +166,22 @@ fn cdn_url_rejects_userinfo_port_and_fragment() {
     ] {
         assert!(cdn_url(url).is_err(), "{url}");
     }
+}
+
+#[test]
+fn cdn_rejects_local_hosts_before_resolution_and_allows_public_192_networks() {
+    for url in [
+        "https://127.0.0.1/a",
+        "https://[::1]/a",
+        "https://169.254.169.254/a",
+        "https://localhost./a",
+        "https://device.local/a",
+        "https://service.internal/a",
+    ] {
+        assert!(crate::network::cdn_url(url).is_err(), "{url}");
+    }
+    assert!(crate::network::public_address("192.0.1.1".parse().unwrap()));
+    assert!(!crate::network::public_address(
+        "192.0.2.1".parse().unwrap()
+    ));
 }

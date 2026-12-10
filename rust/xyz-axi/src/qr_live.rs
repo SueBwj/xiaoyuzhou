@@ -155,7 +155,6 @@ fn identity(response: crate::network::ApiResponse) -> Result<String, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The approved CLI contract requires identity cross-checks and refuses slider challenges.
     #[test]
     fn identity_parser_rejects_challenge() {
         let response = |status, data: Value| crate::network::ApiResponse {
