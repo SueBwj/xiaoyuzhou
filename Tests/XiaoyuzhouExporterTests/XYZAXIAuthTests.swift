@@ -186,7 +186,9 @@ struct XYZAXIAuthTests {
             (.playbackProgressList, "https://api.xiaoyuzhoufm.com/v1/playback-progress/list", "POST"),
             (.userStatsGet, "https://api.xiaoyuzhoufm.com/v1/user-stats/get?uid=u1", "GET"),
             (.playlistPull, "https://api.xiaoyuzhoufm.com/v1/playlist/pull", "POST"),
+            (.playlistPatch, "https://api.xiaoyuzhoufm.com/v1/playlist/patch", "POST"),
             (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get?eid=e1", "GET"),
+            (.playbackProgressUpdate, "https://api.xiaoyuzhoufm.com/v1/playback-progress/update", "POST"),
         ]
         #expect(pinned.count == XYZAXIOperation.allCases.count)
         for entry in pinned {
@@ -212,6 +214,10 @@ struct XYZAXIAuthTests {
             (.episodeGet, "https://api.xiaoyuzhoufm.com/v1/episode/get?eid=%20", "GET"),
             (.historyList, "https://api.xiaoyuzhoufm.com/v1/episode-played/list-history?limit=10", "POST"),
             (.playlistPull, "https://api.xiaoyuzhoufm.com/v1/playlist/pull?x=1", "POST"),
+            (.playlistPatch, "https://api.xiaoyuzhoufm.com/v1/playlist/patch", "GET"),
+            (.playlistPatch, "https://api.xiaoyuzhoufm.com/v1/playlist/patch?x=1", "POST"),
+            (.playbackProgressUpdate, "https://api.xiaoyuzhoufm.com/v1/playback-progress/update", "GET"),
+            (.playbackProgressUpdate, "https://api.xiaoyuzhoufm.com/v1/playback-progress/update?x=1", "POST"),
         ]
         for (op, rawURL, method) in mismatchedValidation {
             var badReq = URLRequest(url: try #require(URL(string: rawURL)))
@@ -222,8 +228,9 @@ struct XYZAXIAuthTests {
         }
 
         let forbidden: [(String, String)] = [
-            ("https://api.xiaoyuzhoufm.com/v1/playlist/patch", "POST"),
-            ("https://api.xiaoyuzhoufm.com/v1/playback-progress/update", "POST"),
+            ("https://api.xiaoyuzhoufm.com/v1/playlist/push", "POST"),
+            ("https://api.xiaoyuzhoufm.com/v1/playlist/patch", "GET"),
+            ("https://api.xiaoyuzhoufm.com/v1/playback-progress/update", "GET"),
             ("https://api.xiaoyuzhoufm.com/v1/subscription/update", "POST"),
             ("https://api.xiaoyuzhoufm.com/v1/profile/get", "POST"),
             ("https://web-api.xiaoyuzhoufm.com/v1/auth/qrcode/create", "GET"),

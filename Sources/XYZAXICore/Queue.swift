@@ -13,19 +13,21 @@ enum QueueCommands {
         "duration_seconds",
     ]
     private static let maxPullPages = 5
+    private static let maxMutationPullPages = 20
+    private static let maxPatchAttempts = 3
     private static let maxEpisodeDetailConcurrency = 4
+
+    enum MutationAction: String, Sendable {
+        case add
+        case remove
+    }
 
     struct QueuePullResult: Sendable {
         let episodeIDs: [String]
+        let rawEpisodeIDs: [String]
         let hasMore: Bool
-    }
-
-    struct EpisodeMetadata: Sendable {
-        let eid: String
-        let pid: String?
-        let title: String?
-        let podcastTitle: String?
-        let durationSeconds: Int?
+        let sha: String?
+        let shaDrifted: Bool
     }
 
     static func helpValue(subcommand: String?) -> Value {
@@ -44,17 +46,46 @@ enum QueueCommands {
                     .string("xyz-axi queue list --limit 10 --format json"),
                 ])),
             ])
+        case "add":
+            return .object([
+                ("usage", .string("xyz-axi queue add <eid> [--format toon|json]")),
+                ("description", .string("Idempotently add an episode to the account playback queue with sha optimistic locking")),
+                ("options", .array([
+                    .string("<eid>: required episode ID"),
+                    .string("--format toon|json: select output format"),
+                ])),
+                ("examples", .array([
+                    .string("xyz-axi queue add <eid>"),
+                    .string("xyz-axi queue add <eid> --format json"),
+                ])),
+            ])
+        case "remove":
+            return .object([
+                ("usage", .string("xyz-axi queue remove <eid> [--format toon|json]")),
+                ("description", .string("Idempotently remove an episode from the account playback queue with sha optimistic locking")),
+                ("options", .array([
+                    .string("<eid>: required episode ID"),
+                    .string("--format toon|json: select output format"),
+                ])),
+                ("examples", .array([
+                    .string("xyz-axi queue remove <eid>"),
+                    .string("xyz-axi queue remove <eid> --format json"),
+                ])),
+            ])
         default:
             return .object([
-                ("usage", .string("xyz-axi queue list [options]")),
-                ("description", .string("Read the Xiaoyuzhou account playback queue")),
+                ("usage", .string("xyz-axi queue <list|add|remove> [options]")),
+                ("description", .string("Read or idempotently update the Xiaoyuzhou account playback queue")),
                 ("options", .array([
                     .string("list: fetch /v1/playlist/pull, episode metadata, and playback progress"),
+                    .string("add <eid>: idempotently prepend episode via /v1/playlist/patch with sha lock (no-op exit 0 if already queued)"),
+                    .string("remove <eid>: idempotently remove episode via /v1/playlist/patch with sha lock (no-op exit 0 if absent)"),
                     .string("--format toon|json: select output format"),
                 ])),
                 ("examples", .array([
                     .string("xyz-axi queue list --help"),
-                    .string("xyz-axi queue list"),
+                    .string("xyz-axi queue add --help"),
+                    .string("xyz-axi queue remove --help"),
                 ])),
             ])
         }
@@ -68,7 +99,7 @@ enum QueueCommands {
         let args = Array(remaining.dropFirst())
         if args.contains("--help") || args.contains("-h") {
             let validHelp = args == ["--help"] || args == ["-h"]
-                || (args.count == 2 && args[0] == "list" && (args[1] == "--help" || args[1] == "-h"))
+                || (args.count == 2 && ["list", "add", "remove"].contains(args[0]) && (args[1] == "--help" || args[1] == "-h"))
             guard validHelp else {
                 return AccountCommandSupport.validationError(
                     "Invalid help arguments",
@@ -80,33 +111,85 @@ enum QueueCommands {
             return Result(output: Renderer.render(helpValue(subcommand: sub), format: format), exitCode: 0)
         }
 
-        let request: (limit: Int, fields: [String])
-        do {
-            request = try parseListArgs(args)
-        } catch let err as AccountCommandSupport.Failure {
-            if case .invalid(let msg) = err {
-                return AccountCommandSupport.validationError(msg, helpCommand: "xyz-axi queue list --help", format: format)
-            }
-            return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: "xyz-axi queue list --help", format: format)
-        } catch {
-            return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: "xyz-axi queue list --help", format: format)
-        }
-
-        do {
-            let (_, client) = try AccountCommandSupport.makeAccountClient(dependencies: dependencies)
-            let (value, exitCode) = try await executeList(
-                client: client,
-                limit: request.limit,
-                fields: request.fields
-            )
-            return Result(output: Renderer.render(value, format: format), exitCode: exitCode)
-        } catch {
-            return AccountCommandSupport.errorResult(
-                error,
-                helpCommand: "xyz-axi queue list --help",
+        guard let sub = args.first else {
+            return AccountCommandSupport.validationError(
+                "Missing queue subcommand",
+                helpCommand: "xyz-axi queue --help",
                 format: format
             )
         }
+
+        switch sub {
+        case "list":
+            let request: (limit: Int, fields: [String])
+            do {
+                request = try parseListArgs(args)
+            } catch let err as AccountCommandSupport.Failure {
+                if case .invalid(let msg) = err {
+                    return AccountCommandSupport.validationError(msg, helpCommand: "xyz-axi queue list --help", format: format)
+                }
+                return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: "xyz-axi queue list --help", format: format)
+            } catch {
+                return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: "xyz-axi queue list --help", format: format)
+            }
+
+            do {
+                let (_, client) = try AccountCommandSupport.makeAccountClient(dependencies: dependencies)
+                let (value, exitCode) = try await executeList(
+                    client: client,
+                    limit: request.limit,
+                    fields: request.fields
+                )
+                return Result(output: Renderer.render(value, format: format), exitCode: exitCode)
+            } catch {
+                return AccountCommandSupport.errorResult(
+                    error,
+                    helpCommand: "xyz-axi queue list --help",
+                    format: format
+                )
+            }
+
+        case "add", "remove":
+            let action: MutationAction = sub == "add" ? .add : .remove
+            let helpCommand = "xyz-axi queue \(sub) --help"
+            let eid: String
+            do {
+                eid = try parseMutationArgs(args)
+            } catch let err as AccountCommandSupport.Failure {
+                if case .invalid(let msg) = err {
+                    return AccountCommandSupport.validationError(msg, helpCommand: helpCommand, format: format)
+                }
+                return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: helpCommand, format: format)
+            } catch {
+                return AccountCommandSupport.validationError("Invalid queue arguments", helpCommand: helpCommand, format: format)
+            }
+
+            do {
+                let (_, client) = try AccountCommandSupport.makeAccountClient(dependencies: dependencies)
+                let value = try await executeMutation(client: client, action: action, eid: eid)
+                return Result(output: Renderer.render(value, format: format), exitCode: 0)
+            } catch {
+                return AccountCommandSupport.errorResult(
+                    error,
+                    helpCommand: helpCommand,
+                    format: format
+                )
+            }
+
+        default:
+            return AccountCommandSupport.validationError(
+                "Unknown queue subcommand",
+                helpCommand: "xyz-axi queue --help",
+                format: format
+            )
+        }
+    }
+
+    private static func parseMutationArgs(_ args: [String]) throws -> String {
+        guard args.count == 2 else {
+            throw AccountCommandSupport.Failure.invalid("Expected `<eid>` for queue \(args.first ?? "mutation")")
+        }
+        return try AccountCommandSupport.validateEpisodeID(args[1])
     }
 
     private static func parseListArgs(_ args: [String]) throws -> (limit: Int, fields: [String]) {
@@ -145,9 +228,12 @@ enum QueueCommands {
 
     static func pullQueue(client: XYZAXIAccountClient, maxPages: Int = maxPullPages) async throws -> QueuePullResult {
         var orderedIDs: [String] = []
+        var rawOrderedIDs: [String] = []
         var seenIDs: Set<String> = []
         var currentCursor: JSONValue?
         var seenCursors: [JSONValue] = []
+        var queueSha: String?
+        var shaDrifted = false
 
         for page in 1...maxPages {
             let payload: [String: JSONValue]
@@ -168,6 +254,23 @@ enum QueueCommands {
                 throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
             }
 
+            let shaField = FieldReader.string("sha", in: dataObj)
+            guard shaField.valid else {
+                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
+            }
+            if shaField.state == .present {
+                guard let pageSha = AccountCommandSupport.trimmedNonEmpty(shaField.value) else {
+                    throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
+                }
+                if let existingSha = queueSha {
+                    if existingSha != pageSha {
+                        shaDrifted = true
+                    }
+                } else {
+                    queueSha = pageSha
+                }
+            }
+
             var pageIDs: [String] = []
             for entry in listValues {
                 guard let raw = entry.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -176,6 +279,7 @@ enum QueueCommands {
                     throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
                 }
                 pageIDs.append(raw)
+                rawOrderedIDs.append(raw)
                 if seenIDs.insert(raw).inserted {
                     orderedIDs.append(raw)
                 }
@@ -201,7 +305,7 @@ enum QueueCommands {
             }
 
             guard let next = nextCursor else {
-                return QueuePullResult(episodeIDs: orderedIDs, hasMore: false)
+                return QueuePullResult(episodeIDs: orderedIDs, rawEpisodeIDs: rawOrderedIDs, hasMore: false, sha: queueSha, shaDrifted: shaDrifted)
             }
             if seenCursors.contains(next) {
                 throw ExporterError.cursorAnomaly(
@@ -211,29 +315,155 @@ enum QueueCommands {
             }
             seenCursors.append(next)
             if page == maxPages {
-                return QueuePullResult(episodeIDs: orderedIDs, hasMore: true)
+                return QueuePullResult(episodeIDs: orderedIDs, rawEpisodeIDs: rawOrderedIDs, hasMore: true, sha: queueSha, shaDrifted: shaDrifted)
             }
             currentCursor = next
         }
 
-        return QueuePullResult(episodeIDs: orderedIDs, hasMore: false)
+        return QueuePullResult(episodeIDs: orderedIDs, rawEpisodeIDs: rawOrderedIDs, hasMore: false, sha: queueSha, shaDrifted: shaDrifted)
+    }
+
+    private static func pullQueueRequiringRevision(
+        client: XYZAXIAccountClient
+    ) async throws -> (episodeIDs: [String], rawEpisodeIDs: [String], sha: String, shaDrifted: Bool) {
+        let pulled = try await pullQueue(client: client, maxPages: maxMutationPullPages)
+        guard !pulled.hasMore else {
+            throw ExporterError.cursorAnomaly(
+                source: XYZAXIOperation.playlistPull.rawValue,
+                reason: "queue_exceeds_max_pages"
+            )
+        }
+        guard let sha = AccountCommandSupport.trimmedNonEmpty(pulled.sha) else {
+            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPull.rawValue)
+        }
+        return (pulled.episodeIDs, pulled.rawEpisodeIDs, sha, pulled.shaDrifted)
+    }
+
+    private static func executeMutation(
+        client: XYZAXIAccountClient,
+        action: MutationAction,
+        eid: String
+    ) async throws -> Value {
+        let wantPresent = (action == .add)
+        for attempt in 1...maxPatchAttempts {
+            let current = try await pullQueueRequiringRevision(client: client)
+            if current.shaDrifted {
+                continue
+            }
+            let isCurrentlyPresent = current.rawEpisodeIDs.contains(eid)
+            if isCurrentlyPresent == wantPresent {
+                return .object([
+                    ("action", .string(action.rawValue)),
+                    ("eid", .string(eid)),
+                    ("status", .string("noop")),
+                    ("in_queue", .bool(wantPresent)),
+                    ("changed", .bool(false)),
+                    ("queue_count", .integer(current.episodeIDs.count)),
+                    ("sha", .string(current.sha)),
+                ])
+            }
+
+            var ops: [JSONValue] = []
+            switch action {
+            case .add:
+                ops.append(.object([
+                    "action": .string("add"),
+                    "item": .string(eid),
+                    "pos": .integer(0),
+                ]))
+            case .remove:
+                // Remove from highest raw index downward so lower indices remain valid within one patch.
+                for (index, item) in current.rawEpisodeIDs.enumerated().reversed() where item == eid {
+                    ops.append(.object([
+                        "action": .string("rem"),
+                        "item": .string(eid),
+                        "pos": .integer(index),
+                    ]))
+                }
+            }
+
+            let requestID = UUID().uuidString.uppercased()
+            let patchRoot: JSONValue
+            do {
+                (patchRoot, _) = try await client.performAuthenticatedRequest(
+                    operation: .playlistPatch,
+                    payload: [
+                        "id": .string(requestID),
+                        "base": .string(current.sha),
+                        "ops": .array(ops),
+                    ]
+                )
+            } catch let err as ExporterError {
+                if case .httpFailure(operation: XYZAXIOperation.playlistPatch.rawValue, status: 409) = err {
+                    continue
+                }
+                throw err
+            }
+
+            guard let dataObj = patchRoot.objectValue?["data"]?.objectValue,
+                  let kind = dataObj["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            else {
+                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPatch.rawValue)
+            }
+
+            if kind == "FIX" || kind == "REJECT" {
+                continue
+            }
+            guard kind == "ACK" else {
+                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPatch.rawValue)
+            }
+
+            let ackID = AccountCommandSupport.trimmedNonEmpty(dataObj["id"]?.stringValue)
+            let ackSha = AccountCommandSupport.trimmedNonEmpty(dataObj["sha"]?.stringValue)
+            guard ackID == requestID, ackSha != nil else {
+                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.playlistPatch.rawValue)
+            }
+
+            let confirmed = try await pullQueueRequiringRevision(client: client)
+            if confirmed.shaDrifted {
+                throw ExporterError.mutationUnconfirmed(
+                    operation: XYZAXIOperation.playlistPatch.rawValue,
+                    reason: "readback_sha_drifted"
+                )
+            }
+            guard confirmed.rawEpisodeIDs.contains(eid) == wantPresent else {
+                throw ExporterError.mutationUnconfirmed(
+                    operation: XYZAXIOperation.playlistPatch.rawValue,
+                    reason: "readback_mismatch"
+                )
+            }
+
+            return .object([
+                ("action", .string(action.rawValue)),
+                ("eid", .string(eid)),
+                ("status", .string(wantPresent ? "added" : "removed")),
+                ("in_queue", .bool(wantPresent)),
+                ("changed", .bool(true)),
+                ("verified", .bool(true)),
+                ("attempts", .integer(attempt)),
+                ("queue_count", .integer(confirmed.episodeIDs.count)),
+                ("sha", .string(confirmed.sha)),
+            ])
+        }
+
+        throw ExporterError.playlistConflict(attempts: maxPatchAttempts)
     }
 
     private static func fetchEpisodesMetadata(
         client: XYZAXIAccountClient,
         episodeIDs: [String]
-    ) async throws -> [String: EpisodeMetadata] {
-        var results: [String: EpisodeMetadata] = [:]
+    ) async throws -> [String: AccountCommandSupport.EpisodeMetadata] {
+        var results: [String: AccountCommandSupport.EpisodeMetadata] = [:]
         var offset = 0
         while offset < episodeIDs.count {
             let end = min(offset + maxEpisodeDetailConcurrency, episodeIDs.count)
             let chunk = Array(episodeIDs[offset..<end])
             offset = end
 
-            try await withThrowingTaskGroup(of: EpisodeMetadata.self) { group in
+            try await withThrowingTaskGroup(of: AccountCommandSupport.EpisodeMetadata.self) { group in
                 for eid in chunk {
                     group.addTask {
-                        try await fetchSingleEpisode(client: client, eid: eid)
+                        try await AccountCommandSupport.fetchSingleEpisode(client: client, eid: eid)
                     }
                 }
                 for try await meta in group {
@@ -242,51 +472,6 @@ enum QueueCommands {
             }
         }
         return results
-    }
-
-    private static func fetchSingleEpisode(
-        client: XYZAXIAccountClient,
-        eid: String
-    ) async throws -> EpisodeMetadata {
-        let (root, _) = try await client.performAuthenticatedRequest(
-            operation: .episodeGet,
-            queryItems: [URLQueryItem(name: "eid", value: eid)]
-        )
-        guard let episodeObj = root.objectValue?["data"]?.objectValue else {
-            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
-        }
-        let returnedID = episodeObj["eid"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard returnedID == eid else {
-            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
-        }
-
-        let directPid = FieldReader.string("pid", in: episodeObj)
-        let podcastObj = episodeObj["podcast"]?.objectValue
-        let nestedPid = podcastObj.map { FieldReader.string("pid", in: $0) }
-        let pid: String?
-        if let d = directPid.value, !d.isEmpty {
-            if let n = nestedPid?.value, !n.isEmpty, d != n {
-                throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
-            }
-            pid = d
-        } else {
-            pid = nestedPid?.value
-        }
-
-        let titleField = FieldReader.string("title", in: episodeObj)
-        let podcastTitleField = podcastObj.map { FieldReader.string("title", in: $0) }
-        let durationField = FieldReader.nonNegativeInt("duration", in: episodeObj)
-        guard titleField.valid, podcastTitleField?.valid ?? true, durationField.valid else {
-            throw ExporterError.invalidResponseShape(operation: XYZAXIOperation.episodeGet.rawValue)
-        }
-
-        return EpisodeMetadata(
-            eid: eid,
-            pid: pid,
-            title: AccountCommandSupport.sanitizeInlineText(titleField.value),
-            podcastTitle: AccountCommandSupport.sanitizeInlineText(podcastTitleField?.value),
-            durationSeconds: durationField.state == .present ? durationField.value : nil
-        )
     }
 
     private static func executeList(

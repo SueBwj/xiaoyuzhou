@@ -749,7 +749,7 @@ struct HistoryStatsQueueTests {
                 ["history", "recent", "--limit", "2"],
                 ["history", "summary", "--fields", "eid"],
                 ["stats", "--unknown", secret],
-                ["queue", "add", "ep-1"],
+                ["queue", "unknown", "ep-1"],
                 ["queue", "list", secret],
             ] {
                 let bad = await CLI.runAsync(badArgs, dependencies: deps)

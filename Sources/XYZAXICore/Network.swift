@@ -12,13 +12,15 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
     case playbackProgressList = "playback_progress.list"
     case userStatsGet = "user_stats.get"
     case playlistPull = "playlist.pull"
+    case playlistPatch = "playlist.patch"
     case episodeGet = "episode.get"
+    case playbackProgressUpdate = "playback_progress.update"
 
     public var host: String {
         switch self {
         case .qrCreate, .qrPoll, .webGetMe:
             return "web-api.xiaoyuzhoufm.com"
-        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .episodeGet:
+        case .refreshToken, .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate:
             return "api.xiaoyuzhoufm.com"
         }
     }
@@ -34,13 +36,15 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         case .playbackProgressList: return "/v1/playback-progress/list"
         case .userStatsGet: return "/v1/user-stats/get"
         case .playlistPull: return "/v1/playlist/pull"
+        case .playlistPatch: return "/v1/playlist/patch"
         case .episodeGet: return "/v1/episode/get"
+        case .playbackProgressUpdate: return "/v1/playback-progress/update"
         }
     }
 
     public var method: String {
         switch self {
-        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull:
+        case .qrCreate, .qrPoll, .refreshToken, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate:
             return "POST"
         case .webGetMe, .profileGet, .userStatsGet, .episodeGet:
             return "GET"
@@ -51,7 +55,7 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
         switch self {
         case .userStatsGet: return ["uid"]
         case .episodeGet: return ["eid"]
-        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull:
+        case .qrCreate, .qrPoll, .webGetMe, .refreshToken, .profileGet, .historyList, .playbackProgressList, .playlistPull, .playlistPatch, .playbackProgressUpdate:
             return []
         }
     }
@@ -82,7 +86,7 @@ public enum XYZAXIOperation: String, CaseIterable, Sendable {
 
     public var isAppAuthenticatedOperation: Bool {
         switch self {
-        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .episodeGet:
+        case .profileGet, .historyList, .playbackProgressList, .userStatsGet, .playlistPull, .playlistPatch, .episodeGet, .playbackProgressUpdate:
             return true
         case .qrCreate, .qrPoll, .webGetMe, .refreshToken:
             return false

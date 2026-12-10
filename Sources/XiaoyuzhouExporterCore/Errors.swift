@@ -24,6 +24,8 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
     case fileWriteFailed(detail: String)
     case cursorAnomaly(source: String, reason: String)
     case partialFailure(incompleteReasons: [String])
+    case playlistConflict(attempts: Int)
+    case mutationUnconfirmed(operation: String, reason: String)
 
     public enum SMSVerificationFailureReason: String, Sendable {
         case httpFailure = "http_failure"
@@ -53,6 +55,8 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .fileWriteFailed: return "file_write_failed"
         case .cursorAnomaly: return "cursor_anomaly"
         case .partialFailure: return "partial_failure"
+        case .playlistConflict: return "playlist_conflict"
+        case .mutationUnconfirmed: return "mutation_unconfirmed"
         }
     }
 
@@ -77,6 +81,8 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
         case .destinationExists, .fileWriteFailed: return "export_write"
         case .cursorAnomaly(let source, _): return source
         case .partialFailure: return "export"
+        case .playlistConflict: return "playlist.patch"
+        case .mutationUnconfirmed(let op, _): return op
         }
     }
 
@@ -156,6 +162,10 @@ public enum ExporterError: Error, Sendable, Equatable, CustomStringConvertible {
             return "\(source) stopped due to pagination cursor anomaly (\(reason))"
         case .partialFailure(let reasons):
             return "partial_failure: export saved with incomplete state (\(reasons.joined(separator: ", ")))"
+        case .playlistConflict(let attempts):
+            return "playlist.patch stopped: queue revision changed concurrently after \(attempts) attempts"
+        case .mutationUnconfirmed(let op, let reason):
+            return "\(op) failed: mutation could not be verified (\(reason))"
         }
     }
 
