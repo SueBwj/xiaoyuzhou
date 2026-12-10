@@ -214,13 +214,11 @@ fn system_powershell() -> Result<String, &'static str> {
 }
 
 fn windows_command(executable: &str, interpreter: &str) -> Result<String, &'static str> {
-    if !interpreter
-        .as_bytes()
-        .get(1..3)
-        .is_some_and(|s| s == b":\\")
+    let interpreter = interpreter.replace('\\', "/");
+    if !interpreter.as_bytes().get(1..3).is_some_and(|s| s == b":/")
         || !interpreter
             .to_ascii_lowercase()
-            .ends_with("\\powershell.exe")
+            .ends_with("/powershell.exe")
         || interpreter.contains(|c: char| c.is_whitespace() || "\"'&|^%!?<>()".contains(c))
     {
         return Err("EXECUTABLE_UNAVAILABLE");
@@ -307,11 +305,41 @@ pub fn config_paths(
 mod launch_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn bash_preserves_windows_interpreter_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let interpreter = root
+            .path()
+            .join("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        std::fs::create_dir_all(interpreter.parent().unwrap()).unwrap();
+        std::fs::write(&interpreter, "#!/bin/sh\nprintf 'trusted interpreter\\n'\n").unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = windows_command(
+            r"C:\Program Files\xyz-axi.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        )
+        .unwrap();
+        let (config, _) = edit_json(&json!({}), Action::Install, &command).unwrap();
+        let actual = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let output = std::process::Command::new("/bin/bash")
+            .args(["-c", actual])
+            .current_dir(root.path())
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"trusted interpreter\n");
+    }
+
     #[test]
     fn windows_encoded_command_is_owned_only_when_its_entire_script_matches() {
         let command = shell_command_for(r"C:\Program Files\xyz-axi\xyz-axi.exe", true).unwrap();
         assert!(
-            command.starts_with(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe ")
+            command.starts_with("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ")
                 || cfg!(windows)
         );
         assert!(windows_command("fixture", r"shadow\powershell.exe").is_err());

@@ -58,12 +58,21 @@ fn powershell_and_cmd_launch_spaced_fixture_with_changed_path() {
         powershell.parent().unwrap(),
     ])
     .unwrap();
-    let command = hooks::shell_command(script.to_str().unwrap()).unwrap();
-    let (config, _) =
-        hooks::edit_json(&serde_json::json!({}), hooks::Action::Install, &command).unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = hooks::config_paths(&home, root.path(), true, None, None, None, None);
+    crate::hook_files::execute(hooks::Action::Install, &paths, script.to_str().unwrap()).unwrap();
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
     let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
+    let bash = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+        .join("Git/bin/bash.exe");
+    assert!(
+        bash.is_file(),
+        "Git Bash is required for this host contract test"
+    );
     for mut runner in [
         {
             let mut c = std::process::Command::new(&powershell);
@@ -75,8 +84,17 @@ fn powershell_and_cmd_launch_spaced_fixture_with_changed_path() {
             c.args(["/d", "/s", "/c", command]);
             c
         },
+        {
+            let mut c = std::process::Command::new(&bash);
+            c.args(["-c", command]);
+            c
+        },
     ] {
-        let output = runner.env("PATH", &path).output().unwrap();
+        let output = runner
+            .env("PATH", &path)
+            .current_dir(&shadow)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
