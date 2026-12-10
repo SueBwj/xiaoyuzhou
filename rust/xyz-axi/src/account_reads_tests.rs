@@ -271,7 +271,7 @@ fn approved_queue_fetches_progress_and_metadata_concurrently() {
         let body = match operation {
             Operation::PlaylistPull => json!({"data":{"list":["ep-a"],"sha":"rev-1"}}),
             Operation::EpisodeGet => { metadata_tx.send(()).unwrap(); progress_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "REQUEST_FAILED")?; json!({"data":{"eid":"ep-a","title":"Episode","duration":120,"podcast":{"pid":"show-a"}}}) },
-            Operation::PlaybackProgressList => { progress_tx.send(()).unwrap(); metadata_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "REQUEST_FAILED")?; json!({"data":[{"eid":"ep-a","pid":"show-a","progress":30.5}]}) },
+            Operation::PlaybackProgressList => { progress_tx.send(()).unwrap(); metadata_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "REQUEST_FAILED")?; return Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: br#"{"data":[{"eid":"ep-a","pid":"show-a","progress":30.123456789012345678901}]}"#.to_vec() }); },
             _ => panic!("unexpected operation"),
         };
         Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
@@ -279,6 +279,14 @@ fn approved_queue_fetches_progress_and_metadata_concurrently() {
     let (value, status) = crate::queue_reads::list(&client, 20).unwrap();
     assert_eq!(status, 0);
     assert_eq!(value["rows"][0]["remaining_seconds"], 90);
+    let json_output = serde_json::to_string(&value).unwrap();
+    let parsed: Value = serde_json::from_str(&json_output).unwrap();
+    assert_eq!(
+        parsed["rows"][0]["progress_seconds"],
+        json!(30.123456789012344)
+    );
+    let toon = crate::toon::render(&value);
+    assert!(toon.contains("30.123456789012344"), "{toon}");
 }
 
 #[test]
@@ -358,7 +366,14 @@ fn approved_history_hides_service_cursor_and_accepts_its_opaque_token() {
     );
     let (next, _) = crate::history_reads::list(&client, Some(token), 1, false).unwrap();
     assert_eq!(next["returned"], 0);
-    assert_eq!(calls.lock().unwrap().len(), 2);
+    let (recent, _) = crate::history_reads::list(&client, None, 1, true).unwrap();
+    assert_eq!(recent["returned"], 1);
+    assert_eq!(recent["has_more"], true);
+    assert_eq!(
+        recent["help"],
+        json!(["Run xyz-axi history list to see more entries"])
+    );
+    assert_eq!(calls.lock().unwrap().len(), 3);
 }
 
 #[test]

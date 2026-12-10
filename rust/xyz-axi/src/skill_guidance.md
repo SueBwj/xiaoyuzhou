@@ -11,7 +11,7 @@ Run `xyz-axi inbox --help` or `xyz-axi inbox list --help` for subscription inbox
 (`inbox list` with `--limit`, `--cursor`, `--fields`).
 Run `xyz-axi recommendations --help` or `xyz-axi recommendations list --help` for episode
 recommendations (`recommendations list --kind hot|trending|new|editor|for-you` with
-`--cursor`, `--max-pages` 1–8, and `--fields`).
+`--max-pages` 1–8 and `--fields`; `--cursor` applies to editor and for-you).
 Run `xyz-axi history --help`, `xyz-axi history list --help`, `xyz-axi history recent --help`,
 or `xyz-axi history summary --help` for account listening history and `--input` 1.0.0 local snapshot options.
 Run `xyz-axi stats --help` for account listening statistics (`total_played_seconds`).

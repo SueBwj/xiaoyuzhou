@@ -166,7 +166,7 @@ where
             .transpose()?
     };
     let mut value = json!({"source":"account","returned":rows.len(),"has_more":has_more,"next_cursor":output_cursor,"truncated":sliced,"history_coverage":if has_more { "partial" } else { "complete" },"progress_coverage":if complete { "complete" } else { "partial" },"rows":rows});
-    if sliced && recent {
+    if recent && (sliced || has_more) {
         value["help"] = json!(["Run xyz-axi history list to see more entries"]);
     } else if sliced {
         value["help"] = json!(["Increase --limit to include the rest of this page"]);

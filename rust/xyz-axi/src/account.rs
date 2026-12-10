@@ -47,72 +47,160 @@ fn exact_service_401(text: &str) -> bool {
     significant == "401" && i64::from(exponent) - fraction as i64 + trailing as i64 == 0
 }
 
-pub fn parse_response_body(bytes: &[u8]) -> Result<Value, &'static str> {
-    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-    struct Unique(Value);
-    impl<'de> Deserialize<'de> for Unique {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct UniqueVisitor;
-            impl<'de> Visitor<'de> for UniqueVisitor {
-                type Value = Unique;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object with unique keys")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
-                    let mut values = serde_json::Map::new();
-                    while let Some((key, value)) = map.next_entry::<String, Value>()? {
-                        if values.insert(key, value).is_some() {
-                            return Err(serde::de::Error::custom("duplicate key"));
-                        }
-                    }
-                    Ok(Unique(Value::Object(values)))
-                }
-            }
-            deserializer.deserialize_map(UniqueVisitor)
-        }
+fn integral_service_code(text: &str) -> bool {
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => match text[index + 1..].parse::<i32>() {
+            Ok(exponent) => (&text[..index], exponent),
+            Err(_) => return false,
+        },
+        None => (text, 0),
+    };
+    let fraction = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
+    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return false;
     }
-    serde_json::from_slice::<Unique>(bytes)
-        .map(|value| value.0)
-        .map_err(|_| "INVALID_RESPONSE")
+    if digits.bytes().all(|b| b == b'0') {
+        return true;
+    }
+    let required = i64::try_from(fraction).unwrap_or(i64::MAX) - i64::from(exponent);
+    required <= 0
+        || usize::try_from(required).ok().is_some_and(|n| {
+            n <= digits.len()
+                && digits.as_bytes()[digits.len() - n..]
+                    .iter()
+                    .all(|b| *b == b'0')
+        })
 }
 
-fn expired(
-    status: u16,
-    body: &Result<Value, &'static str>,
-    write: bool,
-) -> Result<bool, &'static str> {
-    if !write {
-        if status == 401 {
-            return Ok(true);
-        }
-        return Ok(body
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_f64)
-            == Some(401.0));
+struct ParsedBody {
+    value: Result<Value, &'static str>,
+    explicit_401: bool,
+    terminal: Option<&'static str>,
+    empty: bool,
+}
+
+fn interpret_response_body(bytes: &[u8]) -> ParsedBody {
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+    struct Envelope {
+        value: serde_json::Map<String, Value>,
+        invalid: bool,
+        explicit_401: bool,
+        terminal: Option<&'static str>,
     }
-    if status == 409 {
+    impl<'de> Deserialize<'de> for Envelope {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct EnvelopeVisitor;
+            impl<'de> Visitor<'de> for EnvelopeVisitor {
+                type Value = Envelope;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON response object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Envelope, A::Error> {
+                    let mut value = serde_json::Map::new();
+                    let mut invalid = false;
+                    let mut explicit_401 = false;
+                    let mut terminal = None;
+                    while let Some((key, raw)) = map.next_entry::<String, Box<RawValue>>()? {
+                        let decoded: Value = match serde_json::from_str(raw.get()) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                invalid = true;
+                                continue;
+                            }
+                        };
+                        if key == "code" && decoded.is_number() {
+                            if !integral_service_code(raw.get()) {
+                                invalid = true;
+                            }
+                            if exact_service_401(raw.get()) {
+                                explicit_401 = true;
+                            }
+                        }
+                        if value.insert(key.clone(), decoded.clone()).is_some() {
+                            invalid = true;
+                        }
+                        let mut single = serde_json::Map::new();
+                        single.insert(key, decoded);
+                        terminal = terminal.or(crate::network::blocked_with_body(
+                            200,
+                            &Value::Object(single),
+                        ));
+                    }
+                    Ok(Envelope {
+                        value,
+                        invalid,
+                        explicit_401,
+                        terminal,
+                    })
+                }
+            }
+            deserializer.deserialize_map(EnvelopeVisitor)
+        }
+    }
+    match serde_json::from_slice::<Envelope>(bytes) {
+        Ok(parsed) => ParsedBody {
+            value: if parsed.invalid {
+                Err("INVALID_RESPONSE")
+            } else {
+                Ok(Value::Object(parsed.value))
+            },
+            explicit_401: parsed.explicit_401,
+            terminal: parsed.terminal,
+            empty: false,
+        },
+        Err(_) => ParsedBody {
+            value: Err("INVALID_RESPONSE"),
+            explicit_401: false,
+            terminal: None,
+            empty: bytes.is_empty(),
+        },
+    }
+}
+
+#[cfg(test)]
+pub fn parse_response_body(bytes: &[u8]) -> Result<Value, &'static str> {
+    interpret_response_body(bytes).value
+}
+
+fn expired(status: u16, body: &ParsedBody, write: bool) -> Result<bool, &'static str> {
+    if status == 409 && write {
         return Ok(false);
     }
-    let parsed = body.as_ref().map_err(|_| "AMBIGUOUS_RESPONSE")?;
+    if !write && status == 401 && body.empty {
+        return Ok(true);
+    }
+    let parsed = body.value.as_ref().map_err(|_| {
+        if write {
+            "AMBIGUOUS_RESPONSE"
+        } else {
+            "INVALID_RESPONSE"
+        }
+    })?;
     let token = parsed.get("code");
-    let explicit_code = token
-        .and_then(Value::as_number)
-        .is_some_and(|number| exact_service_401(&number.to_string()));
+    if !status_fields_valid(parsed) {
+        return Err(if write {
+            "AMBIGUOUS_RESPONSE"
+        } else {
+            "INVALID_RESPONSE"
+        });
+    }
+    if !write {
+        return Ok(status == 401 || body.explicit_401);
+    }
     let contradictory = parsed.get("success").and_then(Value::as_bool) == Some(true)
         || parsed.get("data").is_some_and(|data| !data.is_null());
-    if status == 401 || explicit_code {
+    if status == 401 || body.explicit_401 {
         if contradictory
-            || !status_fields_valid(parsed)
-            || (status == 401 && token.is_some() && !explicit_code)
-            || (explicit_code && status != 401 && !(200..300).contains(&status))
+            || (status == 401 && token.is_some() && !body.explicit_401)
+            || (body.explicit_401 && status != 401 && !(200..300).contains(&status))
         {
             return Err("AMBIGUOUS_RESPONSE");
         }
         return Ok(true);
     }
-    if (200..300).contains(&status) && (service_failed(parsed) || !status_fields_valid(parsed)) {
+    if (200..300).contains(&status) && service_failed(parsed) {
         return Err("REQUEST_FAILED");
     }
     Ok(false)
@@ -157,20 +245,21 @@ where
     );
     let response =
         transport(Operation::RefreshToken, headers, None).map_err(|_| "REFRESH_FAILED")?;
-    let parsed = if response.body.is_empty() {
-        Ok(Value::Null)
-    } else {
-        parse_response_body(&response.body)
-    };
-    if let Some(reason) =
-        crate::network::blocked_with_body(response.status, parsed.as_ref().unwrap_or(&Value::Null))
-    {
+    let parsed = interpret_response_body(&response.body);
+    if let Some(reason) = parsed.terminal.or(crate::network::blocked_with_body(
+        response.status,
+        parsed.value.as_ref().unwrap_or(&Value::Null),
+    )) {
         return Err(reason);
     }
     if !(200..300).contains(&response.status) {
         return Err("REFRESH_FAILED");
     }
-    let body = parsed.map_err(|_| "REFRESH_FAILED")?;
+    let body = if parsed.empty {
+        Value::Null
+    } else {
+        parsed.value.map_err(|_| "REFRESH_FAILED")?
+    };
     if (!body.is_null() && (!body.is_object() || !status_fields_valid(&body)))
         || service_failed(&body)
     {
@@ -299,7 +388,6 @@ where
     fn retry_send(
         &self,
         expected: &[u8],
-        write: bool,
         send: impl FnOnce(&[u8]) -> TransportResult,
     ) -> TransportResult {
         let send_current = |current: Option<Vec<u8>>| {
@@ -316,14 +404,8 @@ where
             self.terminal(None)?;
             send(&current)
         };
-        if write {
-            coordination::with_session(&self.directory, &self.store, send_current)
-                .map_err(|_| "CREDENTIAL_UNREADABLE")?
-        } else {
-            let (_, current) = coordination::load_session(&self.directory, &self.store)
-                .map_err(|_| "CREDENTIAL_UNREADABLE")?;
-            send_current(current)
-        }
+        coordination::with_session(&self.directory, &self.store, send_current)
+            .map_err(|_| "CREDENTIAL_UNREADABLE")?
     }
 
     pub fn request_json(
@@ -407,11 +489,11 @@ where
         let result = send(&session);
         self.terminal(None)?;
         let mut response = result?;
-        let mut parsed = parse_response_body(&response.body);
-        self.terminal(crate::network::blocked_with_body(
+        let mut parsed = interpret_response_body(&response.body);
+        self.terminal(parsed.terminal.or(crate::network::blocked_with_body(
             response.status,
-            parsed.as_ref().unwrap_or(&Value::Null),
-        ))?;
+            parsed.value.as_ref().unwrap_or(&Value::Null),
+        )))?;
         if expired(
             response.status,
             &parsed,
@@ -491,36 +573,22 @@ where
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let result = self.retry_send(
-                    &replacement,
-                    matches!(
-                        operation,
-                        Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
-                    ),
-                    send,
-                );
+                let result = self.retry_send(&replacement, send);
                 self.terminal(None)?;
                 response = result?;
             } else {
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let result = self.retry_send(
-                    &replacement,
-                    matches!(
-                        operation,
-                        Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
-                    ),
-                    send,
-                );
+                let result = self.retry_send(&replacement, send);
                 self.terminal(None)?;
                 response = result?;
             }
-            parsed = parse_response_body(&response.body);
-            self.terminal(crate::network::blocked_with_body(
+            parsed = interpret_response_body(&response.body);
+            self.terminal(parsed.terminal.or(crate::network::blocked_with_body(
                 response.status,
-                parsed.as_ref().unwrap_or(&Value::Null),
-            ))?;
+                parsed.value.as_ref().unwrap_or(&Value::Null),
+            )))?;
             if expired(
                 response.status,
                 &parsed,
@@ -533,7 +601,7 @@ where
             }
         }
         self.terminal(None)?;
-        Ok((response, parsed))
+        Ok((response, parsed.value))
     }
 }
 
@@ -722,9 +790,9 @@ mod tests {
                 })
             }
             Operation::ProfileGet => Ok(ApiResponse {
-                status: 403,
+                status: 200,
                 headers: HeaderMap::new(),
-                body: br#"{"message":"slider verification required"}"#.to_vec(),
+                body: br#"{"message":"slider verification required","message":"other"}"#.to_vec(),
             }),
             _ => panic!("unexpected request"),
         })
@@ -803,7 +871,33 @@ mod tests {
     }
 
     #[test]
-    fn approved_write_retry_orders_logout_after_send() {
+    fn approved_response_rejects_spoofed_and_ambiguous_service_codes() {
+        for text in [
+            r#"{"code":{"$serde_json::private::Number":"401"}}"#,
+            r#"{"code":"401"}"#,
+            r#"{"code":401,"code":0}"#,
+            r#"{"code":200.00000000000000001}"#,
+        ] {
+            let body = interpret_response_body(text.as_bytes());
+            assert!(expired(200, &body, true).is_err(), "{text}");
+        }
+        for text in [
+            r#"{"code":401,"message":"captcha required","code":0}"#,
+            r#"{"error":"challenge","error":"other"}"#,
+            r#"{"message":"captcha required","other":1e999,"other":0}"#,
+        ] {
+            let body = interpret_response_body(text.as_bytes());
+            assert_eq!(body.terminal, Some("CHALLENGE_REQUIRED"));
+            assert!(expired(401, &body, false).is_err());
+        }
+        let empty = interpret_response_body(b"");
+        assert_eq!(expired(401, &empty, false), Ok(true));
+        let exact = interpret_response_body(br#"{"code":4.0100e2}"#);
+        assert_eq!(expired(200, &exact, true), Ok(true));
+    }
+
+    #[test]
+    fn approved_read_and_write_retries_order_logout_after_send() {
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
         #[derive(Clone)]
@@ -819,64 +913,79 @@ mod tests {
                 self.0.delete()
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let store = Shared(Arc::new(Store::default()));
-        let session =
-            json!({"accessToken":"old-access","refreshToken":"old-refresh","deviceId":"device-a"});
-        coordination::commit(
-            dir.path(),
-            &store,
-            0,
-            false,
-            &serde_json::to_vec(&session).unwrap(),
-        )
-        .unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let client = AccountClient::new(dir.path(), store.clone(), |op, _, headers: HeaderMap, _| {
+        for operation in [Operation::EpisodeGet, Operation::PlaylistPatch] {
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let store = Shared(Arc::new(Store::default()));
+            let session = json!({"accessToken":"old-access","refreshToken":"old-refresh","deviceId":"device-a"});
+            coordination::commit(
+                dir.path(),
+                &store,
+                0,
+                false,
+                &serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let client = AccountClient::new(dir.path(), store.clone(), |op, _, headers: HeaderMap, _| {
             let body = match op {
-                Operation::PlaylistPatch if headers["x-jike-access-token"] == "old-access" => json!({"code":401}),
+                Operation::PlaylistPatch | Operation::EpisodeGet if headers["x-jike-access-token"] == "old-access" => json!({"code":401}),
                 Operation::RefreshToken => json!({"x-jike-access-token":"new-access","x-jike-refresh-token":"new-refresh"}),
-                Operation::PlaylistPatch => { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "NETWORK_ERROR")?; json!({"data":{"kind":"ACK"}}) },
+                Operation::PlaylistPatch | Operation::EpisodeGet => { started_tx.send(()).unwrap(); release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).map_err(|_| "NETWORK_ERROR")?; json!({"data":{"kind":"ACK"}}) },
                 _ => panic!("unexpected operation"),
             };
             Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
         }).unwrap();
-        std::thread::scope(|scope| {
-            let writer = scope
-                .spawn(|| client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec())));
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let (attempt_tx, attempt_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let logout_dir = dir.path();
-            let logout_store = &store;
-            let logout = scope.spawn(move || {
-                attempt_tx.send(()).unwrap();
-                done_tx
-                    .send(coordination::logout(logout_dir, logout_store))
-                    .unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    client.request(
+                        operation,
+                        if matches!(operation, Operation::EpisodeGet) {
+                            Some("episode-1")
+                        } else {
+                            None
+                        },
+                        if matches!(operation, Operation::PlaylistPatch) {
+                            Some(b"{}".to_vec())
+                        } else {
+                            None
+                        },
+                    )
+                });
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let (attempt_tx, attempt_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let logout_dir = dir.path();
+                let logout_store = &store;
+                let logout = scope.spawn(move || {
+                    attempt_tx.send(()).unwrap();
+                    done_tx
+                        .send(coordination::logout(logout_dir, logout_store))
+                        .unwrap();
+                });
+                attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    done_rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                release_tx.send(()).unwrap();
+                assert_eq!(writer.join().unwrap().unwrap().status, 200);
+                assert!(
+                    done_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .unwrap()
+                );
+                logout.join().unwrap();
             });
-            attempt_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(matches!(
-                done_rx.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
-            release_tx.send(()).unwrap();
-            assert_eq!(writer.join().unwrap().unwrap().status, 200);
-            assert!(
-                done_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap()
-                    .unwrap()
-            );
-            logout.join().unwrap();
-        });
+        }
     }
 
     #[test]

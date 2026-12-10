@@ -3,6 +3,30 @@ use std::path::Path;
 
 const LIMIT: u64 = 10 * 1024 * 1024;
 
+#[cfg(test)]
+#[test]
+fn local_volume_check_binds_open_to_confirmed_device() {
+    use std::cell::Cell;
+    let calls = Cell::new(0);
+    for name in [
+        r"\Device\Mup\server\share",
+        r"\??\C:\redirect",
+        r"\Device\HarddiskVolume2\redirect",
+    ] {
+        let target: Vec<u16> = name.encode_utf16().collect();
+        assert!(with_local_volume(&target, |_| calls.set(calls.get() + 1)).is_err());
+    }
+    assert_eq!(calls.get(), 0);
+    let target: Vec<u16> = r"\Device\HarddiskVolume2".encode_utf16().collect();
+    let opened = with_local_volume(&target, |name| {
+        calls.set(calls.get() + 1);
+        String::from_utf16(name).unwrap()
+    })
+    .unwrap();
+    assert_eq!(opened, r"\Device\HarddiskVolume2");
+    assert_eq!(calls.get(), 1);
+}
+
 #[cfg(unix)]
 pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     use std::ffi::CString;
@@ -60,11 +84,23 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+#[cfg(any(windows, test))]
+fn with_local_volume<T>(target: &[u16], open: impl FnOnce(&[u16]) -> T) -> Result<T, &'static str> {
+    let name = String::from_utf16(target).map_err(|_| "Input must be on a local drive")?;
+    let Some(number) = name.strip_prefix(r"\Device\HarddiskVolume") else {
+        return Err("Input must be on a local drive");
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Input must be on a local drive");
+    }
+    Ok(open(target))
+}
+
 #[cfg(windows)]
 pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Component, Prefix};
 
@@ -106,9 +142,8 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn QueryDosDeviceW(device: *const u16, target: *mut u16, length: u32) -> u32;
     }
-    const BACKUP_SEMANTICS: u32 = 0x02000000;
     const OPEN_REPARSE_POINT: u32 = 0x00200000;
     const REPARSE_ATTRIBUTE: u32 = 0x400;
     let absolute = if path.is_absolute() {
@@ -127,21 +162,72 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
         _ => return Err("Input must be on a local drive"),
     };
-    let drive_root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-    // Check the drive mapping before opening any component, including the root.
-    if !matches!(unsafe { GetDriveTypeW(drive_root.as_ptr()) }, 2 | 3 | 5 | 6) {
-        return Err("Input must be on a local drive");
-    }
     if parts.next() != Some(Component::RootDir) {
         return Err("Cannot open input file");
     }
-    let mut root = std::path::PathBuf::from(prefix.as_os_str());
-    root.push("\\");
-    let mut directory = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-        .open(root)
-        .map_err(|_| "Cannot open input file")?;
+    let device = [u16::from(drive), b':' as u16, 0];
+    let mut targets = vec![0u16; 32768];
+    let length =
+        unsafe { QueryDosDeviceW(device.as_ptr(), targets.as_mut_ptr(), targets.len() as u32) }
+            as usize;
+    if length == 0 || length > targets.len() {
+        return Err("Input must be on a local drive");
+    }
+    let end = targets[..length]
+        .iter()
+        .position(|c| *c == 0)
+        .ok_or("Input must be on a local drive")?;
+    let mut directory = with_local_volume(&targets[..end], |target| {
+        let mut name = target.to_vec();
+        name.push(b'\\' as u16);
+        let length = u16::try_from(name.len() * 2).map_err(|_| "Cannot open input file")?;
+        let mut unicode = UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: std::ptr::null_mut(),
+            object_name: &mut unicode,
+            attributes: 0x40,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut io = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut handle = std::ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                0x80000000 | 0x00100000,
+                &mut attributes,
+                &mut io,
+                std::ptr::null(),
+                0,
+                0x7,
+                1,
+                OPEN_REPARSE_POINT | 0x20 | 0x1,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 || handle.is_null() {
+            return Err("Cannot open input file");
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle.cast()) })
+    })??;
+    if directory
+        .metadata()
+        .map_err(|_| "Cannot inspect input file")?
+        .file_attributes()
+        & REPARSE_ATTRIBUTE
+        != 0
+    {
+        return Err("Cannot open input file");
+    }
     let components: Vec<_> = parts.filter(|p| !matches!(p, Component::CurDir)).collect();
     if components.is_empty() {
         return Err("Input must be a regular file");

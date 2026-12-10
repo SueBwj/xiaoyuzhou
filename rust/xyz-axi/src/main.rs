@@ -758,7 +758,13 @@ fn account_history(
     let invalid = |reason: String| {
         error(
             reason,
-            "Valid flags: --input, --limit, --cursor, --fields, --format, --help",
+            if summary {
+                "Valid flags: --max-pages, --format, --help"
+            } else if recent {
+                "Valid flags: --fields, --format, --help"
+            } else {
+                "Valid flags: --limit, --cursor, --fields, --format, --help"
+            },
             format,
             "VALIDATION_ERROR",
             2,
@@ -1022,7 +1028,11 @@ fn local_history(args: &[&str], format: Format) -> (String, u8) {
     let invalid = |message: &str| {
         error(
             message.into(),
-            "Valid flags: --input, --limit (list only), --fields (list or recent), --format, --help",
+            match args.get(1).copied() {
+                Some("summary") => "Valid flags: --input, --format, --help",
+                Some("recent") => "Valid flags: --input, --fields, --format, --help",
+                _ => "Valid flags: --input, --limit, --fields, --format, --help",
+            },
             format,
             "VALIDATION_ERROR",
             2,
@@ -1209,6 +1219,35 @@ mod cli_tests {
         ] {
             let (_, code) = run(&args(&command), false, &mut auth);
             assert_eq!(code, 2, "{command:?}");
+        }
+        for (command, includes, excludes) in [
+            (
+                vec!["history", "summary", "--bogus", "x"],
+                "--max-pages",
+                "--limit",
+            ),
+            (
+                vec![
+                    "history",
+                    "summary",
+                    "--input",
+                    "export.json",
+                    "--bogus",
+                    "x",
+                ],
+                "--input",
+                "--fields",
+            ),
+            (
+                vec!["history", "recent", "--bogus", "x"],
+                "--fields",
+                "--cursor",
+            ),
+        ] {
+            let (output, status) = run(&args(&command), false, &mut auth);
+            assert_eq!(status, 2);
+            assert!(output.contains(includes), "{output}");
+            assert!(!output.contains(excludes), "{output}");
         }
         assert_eq!(auth.client_calls, 0);
     }
