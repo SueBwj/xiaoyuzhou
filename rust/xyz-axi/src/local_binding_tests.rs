@@ -1,4 +1,4 @@
-use super::local_binding::{DisabledTrust, Trust, register, resolve};
+use super::local_binding::{DisabledTrust, Trust, register, resolve, resolve_with_platform};
 use std::{
     cell::Cell,
     fs,
@@ -75,6 +75,38 @@ fn project_binding_requires_explicit_registration_and_current_trust() {
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
     fs::write(&record, vec![b'x'; 4097]).unwrap();
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
+}
+
+#[test]
+fn unsupported_platform_rejects_before_consulting_trust() {
+    struct ObservableTrust(Cell<usize>);
+    impl Trust for ObservableTrust {
+        fn registry(&self, _: &Path) -> bool {
+            self.0.set(self.0.get() + 1);
+            true
+        }
+        fn project_identity(&self, _: &Path) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            Some("project".into())
+        }
+        fn executable_identity(&self, _: &Path) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            Some("executable".into())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let trust = ObservableTrust(Cell::new(0));
+    let record = root.path().canonicalize().unwrap().join("missing-record");
+    assert_eq!(
+        resolve_with_platform(root.path(), &record, root.path(), &trust, false),
+        None
+    );
+    assert_eq!(trust.0.get(), 0);
+    #[cfg(windows)]
+    {
+        assert_eq!(resolve(root.path(), &record, root.path(), &trust), None);
+        assert_eq!(trust.0.get(), 0);
+    }
 }
 
 #[cfg(windows)]

@@ -203,7 +203,17 @@ pub fn register(
 }
 
 pub fn resolve(registry: &Path, record: &Path, cwd: &Path, trust: &impl Trust) -> Option<PathBuf> {
-    if cfg!(windows) {
+    resolve_with_platform(registry, record, cwd, trust, !cfg!(windows))
+}
+
+pub(crate) fn resolve_with_platform(
+    registry: &Path,
+    record: &Path,
+    cwd: &Path,
+    trust: &impl Trust,
+    supported: bool,
+) -> Option<PathBuf> {
+    if !supported {
         return None;
     }
     let registry = registry.canonicalize().ok()?;
