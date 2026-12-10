@@ -27,8 +27,10 @@ impl Trust for FixtureTrust {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn project_binding_requires_explicit_registration_and_current_trust() {
+    use std::os::unix::fs::MetadataExt;
     let temp = tempfile::tempdir().unwrap();
     let registry = temp.path().join("private");
     let project = temp.path().join("checkout");
@@ -47,11 +49,14 @@ fn project_binding_requires_explicit_registration_and_current_trust() {
     assert!(register(&registry, &project, &executable, &DisabledTrust).is_err());
     let record = register(&registry, &project, &executable, &trust).unwrap();
     let before = fs::read(&record).unwrap();
+    let original = fs::File::open(&record).unwrap();
+    let original_id = original.metadata().unwrap().ino();
     assert_eq!(
         register(&registry, &project, &executable, &trust).unwrap(),
         record
     );
     assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(fs::metadata(&record).unwrap().ino(), original_id);
     assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
     assert_eq!(
         resolve(&registry, &record, &project, &trust),
@@ -72,10 +77,36 @@ fn project_binding_requires_explicit_registration_and_current_trust() {
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_binding_is_disabled_without_file_permission_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("private");
+    let project = temp.path().join("checkout");
+    let executable = temp.path().join("fixture.exe");
+    fs::create_dir(&registry).unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("fixture-identity"), "project").unwrap();
+    fs::write(&executable, "inert").unwrap();
+    let trust = FixtureTrust {
+        allowed: Cell::new(true),
+        registry: registry.canonicalize().unwrap(),
+    };
+    assert_eq!(
+        register(&registry, &project, &executable, &trust).unwrap_err(),
+        "PLATFORM_TRUST_UNAVAILABLE"
+    );
+    assert!(fs::read_dir(&registry).unwrap().next().is_none());
+    assert_eq!(
+        resolve(&registry, &registry.join("binding.json"), &project, &trust),
+        None
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn binding_record_symlink_is_never_read_or_replaced() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = tempfile::tempdir().unwrap();
     let registry = temp.path().join("private");
     let project = temp.path().join("checkout");
@@ -90,10 +121,12 @@ fn binding_record_symlink_is_never_read_or_replaced() {
     };
     let record = register(&registry, &project, &executable, &trust).unwrap();
     let target = temp.path().join("target");
-    fs::write(&target, "untouched").unwrap();
+    let valid_record = fs::read(&record).unwrap();
+    fs::write(&target, &valid_record).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     fs::remove_file(&record).unwrap();
     symlink(&target, &record).unwrap();
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
     assert!(register(&registry, &project, &executable, &trust).is_err());
-    assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+    assert_eq!(fs::read(target).unwrap(), valid_record);
 }

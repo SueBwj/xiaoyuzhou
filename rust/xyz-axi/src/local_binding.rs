@@ -119,6 +119,9 @@ pub fn register(
     executable: &Path,
     trust: &impl Trust,
 ) -> Result<PathBuf, &'static str> {
+    if cfg!(windows) {
+        return Err("PLATFORM_TRUST_UNAVAILABLE");
+    }
     let (registry, project, executable, project_id, executable_id) =
         checked_paths(registry, project, executable, trust)?;
     let project = project.to_str().ok_or("UNTRUSTED_BINDING")?;
@@ -200,6 +203,9 @@ pub fn register(
 }
 
 pub fn resolve(registry: &Path, record: &Path, cwd: &Path, trust: &impl Trust) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     let registry = registry.canonicalize().ok()?;
     if !trust.registry(&registry) || record.parent()? != registry {
         return None;
