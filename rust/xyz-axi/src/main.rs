@@ -1,9 +1,14 @@
 mod account;
+mod account_reads;
+#[cfg(test)]
+mod account_reads_tests;
 mod auth;
 mod coordination;
 #[cfg(test)]
 mod coordination_tests;
 mod credentials;
+#[allow(dead_code)]
+mod history_snapshot;
 #[allow(dead_code)]
 mod network;
 #[cfg(test)]
@@ -16,6 +21,9 @@ mod qr_tests;
 mod sanitize;
 #[cfg(test)]
 mod sanitize_tests;
+mod snapshot_file;
+#[allow(dead_code)]
+mod stats;
 mod terminal;
 mod tokens;
 mod toon;
@@ -132,6 +140,12 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             "VALIDATION_ERROR",
             2,
         );
+    }
+    if remaining.first() == Some(&"history") && remaining.contains(&"--input") {
+        return local_history(&remaining, format);
+    }
+    if remaining.first() == Some(&"stats") {
+        return account_stats(&remaining, format);
     }
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
@@ -323,6 +337,176 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     (render(&value, format), 0)
 }
 
+fn account_stats(args: &[&str], format: Format) -> (String, u8) {
+    const DEFAULT: &[&str] = &[
+        "source",
+        "total_played_seconds",
+        "total_played_formatted",
+        "total_played_status",
+    ];
+    const ALLOWED: &[&str] = &[
+        "source",
+        "total_played_seconds",
+        "total_played_formatted",
+        "total_played_status",
+        "subscription_count",
+        "following_count",
+        "follower_count",
+        "uid_present",
+    ];
+    if args == ["stats", "--help"] || args == ["stats", "-h"] {
+        return (
+            render(
+                &json!({"description":"Read account listening statistics", "usage":"xyz-axi stats [--fields LIST] [--format toon|json]", "fields":ALLOWED}),
+                format,
+            ),
+            0,
+        );
+    }
+    let fields: Vec<&str> = match args {
+        ["stats"] => DEFAULT.to_vec(),
+        ["stats", "--fields", fields] => fields.split(',').collect(),
+        _ => {
+            return error(
+                "Unknown or unsupported stats argument".into(),
+                "Valid flags: --fields, --format, --help",
+                format,
+                "VALIDATION_ERROR",
+                2,
+            );
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    if fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| !ALLOWED.contains(field) || !seen.insert(*field))
+    {
+        return error(
+            "Invalid --fields".into(),
+            "Use xyz-axi stats --help for valid fields",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        );
+    }
+    let result = (|| {
+        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
+        let client = account::AccountClient::new(
+            &directory,
+            credentials::NativeStore,
+            |op, query, headers, body| {
+                transport
+                    .send(op, query, headers, body)
+                    .map_err(|_| "NETWORK_ERROR")
+            },
+        )?;
+        account_reads::stats(&client)
+    })();
+    match result {
+        Ok((value, status)) => {
+            let mut selected = serde_json::Map::new();
+            for field in fields {
+                selected.insert(field.into(), value[field].clone());
+            }
+            (render(&Value::Object(selected), format), status)
+        }
+        Err(code) => error(
+            "Account statistics could not be read".into(),
+            if code == "NOT_LOGGED_IN" {
+                "Run xyz-axi auth login"
+            } else {
+                "Check the account service and run xyz-axi auth status"
+            },
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn local_history(args: &[&str], format: Format) -> (String, u8) {
+    let invalid = |message: &str| {
+        error(
+            message.into(),
+            "Use xyz-axi history list --input <file> [--limit N] [--fields LIST]",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        )
+    };
+    let Some(action @ ("list" | "recent" | "summary")) = args.get(1).copied() else {
+        return invalid("Unknown history command");
+    };
+    let mut input = None;
+    let mut fields = None;
+    let mut limit = if action == "recent" { 1 } else { 20 };
+    let mut limit_seen = false;
+    let mut index = 2;
+    while index < args.len() {
+        let Some(value) = args
+            .get(index + 1)
+            .copied()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        else {
+            return invalid("Missing option value");
+        };
+        match args[index] {
+            "--input" if input.is_none() && !value.contains("://") => input = Some(value),
+            "--fields" if fields.is_none() && action != "summary" => fields = Some(value),
+            "--limit" if !limit_seen && action == "list" => {
+                let Ok(number @ 1..=100) = value.parse::<usize>() else {
+                    return invalid("--limit requires 1 to 100");
+                };
+                limit = number;
+                limit_seen = true;
+            }
+            _ => return invalid("Unknown or incompatible history option"),
+        }
+        index += 2;
+    }
+    let Some(input) = input else {
+        return invalid("--input requires a local file");
+    };
+    let bytes = match snapshot_file::read(std::path::Path::new(input)) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            return error(
+                reason.into(),
+                "Choose a regular local 1.0.0 export file no larger than 10 MiB",
+                format,
+                "LOCAL_IO_ERROR",
+                1,
+            );
+        }
+    };
+    let snapshot = match history_snapshot::Snapshot::parse(&bytes) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            return error(
+                reason.into(),
+                "Choose a valid 1.0.0 export",
+                format,
+                "LOCAL_IO_ERROR",
+                1,
+            );
+        }
+    };
+    let result = if action == "summary" {
+        Ok(snapshot.summary())
+    } else {
+        let selected: Vec<&str> = fields
+            .map(|v| v.split(',').collect())
+            .unwrap_or_else(|| history_snapshot::DEFAULT_FIELDS.to_vec());
+        snapshot.list(limit, &selected, action == "recent")
+    };
+    match result {
+        Ok((value, status)) => (render(&value, format), status),
+        Err(reason) => invalid(reason),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Result<Vec<String>, _> = std::env::args_os()
         .skip(1)
@@ -371,6 +555,35 @@ mod cli_tests {
     }
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_local_history_uses_snapshot_without_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("history.json");
+        std::fs::write(&path, br#"{"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":1,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"ep-a","title":"First episode"}],"episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":0,"fieldStates":{"progressSeconds":"present"}}]}}"#).unwrap();
+        let mut auth = MemoryAuth { active: false };
+        let (output, code) = run(
+            &args(&[
+                "history",
+                "list",
+                "--input",
+                path.to_str().unwrap(),
+                "--format",
+                "json",
+            ]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["rows"][0]["eid"], "ep-a");
+        assert_eq!(value["rows"][0]["progress_seconds"], 0);
+        assert_eq!(value["rows"][0].as_object().unwrap().len(), 4);
+        assert!(!auth.active);
     }
 
     #[test]

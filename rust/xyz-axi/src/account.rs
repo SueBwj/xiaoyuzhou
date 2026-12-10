@@ -74,84 +74,53 @@ where
     serde_json::to_vec(&json!({"accessToken": access, "refreshToken": refresh, "deviceId": field(&session, "deviceId").map_err(|_| "REFRESH_FAILED")?, "savedAt": chrono::Utc::now().to_rfc3339()})).map_err(|_| "REFRESH_FAILED")
 }
 
-pub fn status<S, T>(
-    directory: &Path,
-    store: &S,
-    mut transport: T,
-) -> Result<(bool, bool), &'static str>
+pub fn status<S, T>(directory: &Path, store: &S, transport: T) -> Result<(bool, bool), &'static str>
 where
     S: CredentialStore,
-    T: FnMut(Operation, HeaderMap, Option<Vec<u8>>) -> TransportResult,
+    T: FnMut(Operation, HeaderMap, Option<Vec<u8>>) -> TransportResult + Send,
 {
-    let (generation, bytes) =
-        coordination::load_session(directory, store).map_err(|_| "CREDENTIAL_UNREADABLE")?;
-    let Some(bytes) = bytes else {
-        return Ok((false, false));
+    struct BorrowedStore<'a, S>(&'a S);
+    impl<S: CredentialStore> CredentialStore for BorrowedStore<'_, S> {
+        fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+            self.0.load()
+        }
+        fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+            self.0.save(generation, bytes)
+        }
+        fn delete(&self) -> Result<bool, ()> {
+            self.0.delete()
+        }
+    }
+    let transport = std::sync::Mutex::new(transport);
+    let client = match AccountClient::new(
+        directory,
+        BorrowedStore(store),
+        |operation, _, headers, body| {
+            (transport.lock().map_err(|_| "NETWORK_ERROR")?)(operation, headers, body)
+        },
+    ) {
+        Ok(client) => client,
+        Err("NOT_LOGGED_IN") => return Ok((false, false)),
+        Err(error) => return Err(error),
     };
-    let session = parse_session(&bytes)?;
-    let mut response = transport(
-        Operation::ProfileGet,
-        qr_live::app_headers(
-            field(&session, "deviceId")?,
-            field(&session, "accessToken")?,
-        )?,
-        None,
-    )?;
-    if let Some(reason) = crate::network::blocked(&response) {
-        return Err(reason);
-    }
-    let mut did_refresh = false;
-    if expired(&response) {
-        let mut failure = "REFRESH_FAILED";
-        let (_, replacement) =
-            coordination::refresh_once(directory, store, generation, |current| {
-                refreshed(&mut transport, current).map_err(|reason| {
-                    failure = reason;
-                })
-            })
-            .map_err(|error| match error {
-                coordination::RefreshError::Storage => "CREDENTIAL_SAVE_FAILED",
-                coordination::RefreshError::Refresh => failure,
-                _ => "REFRESH_FAILED",
-            })?;
-        let updated = parse_session(&replacement)?;
-        response = transport(
-            Operation::ProfileGet,
-            qr_live::app_headers(
-                field(&updated, "deviceId")?,
-                field(&updated, "accessToken")?,
-            )?,
-            None,
-        )?;
-        did_refresh = true;
-    }
-    let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    if let Some(reason) = crate::network::blocked(&response) {
-        return Err(reason);
-    }
-    if expired(&response) {
-        return Err("AUTH_EXPIRED");
-    }
-    if !(200..300).contains(&response.status)
-        || body.get("success").and_then(Value::as_bool) == Some(false)
-        || body
-            .get("code")
-            .and_then(Value::as_i64)
-            .is_some_and(|code| code != 0 && code != 200)
-    {
-        return Err("PROFILE_FAILED");
-    }
+    let response = client.request(Operation::ProfileGet, None, None)?;
+    let body = crate::account_reads::json_response(response).map_err(|_| "PROFILE_FAILED")?;
     let uid = body
         .pointer("/data/uid")
         .or_else(|| body.pointer("/data/user/uid"))
         .or_else(|| body.get("uid"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|uid| !uid.is_empty());
     if uid.is_none() {
         return Err("PROFILE_FAILED");
     }
-    Ok((true, did_refresh))
+    let refreshed = client
+        .state
+        .lock()
+        .map_err(|_| "CREDENTIAL_UNREADABLE")?
+        .refreshed;
+    Ok((true, refreshed))
 }
 
 struct ClientState {
@@ -192,6 +161,17 @@ where
         })
     }
 
+    fn terminal(&self, reason: Option<&'static str>) -> Result<(), &'static str> {
+        let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+        if state.failure.is_none() {
+            state.failure = reason;
+        }
+        match state.failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn request(
         &self,
         operation: Operation,
@@ -228,30 +208,26 @@ where
         };
         let send = |session: &[u8]| {
             let session = parse_session(session)?;
-            let headers = qr_live::app_headers(
+            let mut headers = qr_live::app_headers(
                 field(&session, "deviceId")?,
                 field(&session, "accessToken")?,
             )?;
+            if matches!(operation, Operation::PlaylistPatch) {
+                headers.insert("x-jike-device-name", HeaderValue::from_static("xyz-axi"));
+            }
             (self.transport)(operation, query, headers, body.clone())
         };
-        let mut response = send(&session)?;
-        if let Some(reason) = crate::network::blocked(&response) {
-            self.state
-                .lock()
-                .map_err(|_| "CREDENTIAL_UNREADABLE")?
-                .failure = Some(reason);
-            return Err(reason);
-        }
+        let result = send(&session);
+        self.terminal(None)?;
+        let mut response = result?;
+        self.terminal(crate::network::blocked(&response))?;
         if expired(&response) {
             if matches!(
                 operation,
                 Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
             ) {
-                self.state
-                    .lock()
-                    .map_err(|_| "CREDENTIAL_UNREADABLE")?
-                    .failure = Some("AUTH_EXPIRED");
-                return Err("AUTH_EXPIRED");
+                self.terminal(Some("AUTH_EXPIRED"))?;
+                unreachable!();
             }
             let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
             if let Some(error) = state.failure {
@@ -279,9 +255,15 @@ where
                     },
                 );
                 match result {
-                    Ok((next, session)) => {
+                    Ok((next, replacement)) => {
+                        let old_id = field(&parse_session(&state.session)?, "deviceId")?.to_owned();
+                        let new_id = field(&parse_session(&replacement)?, "deviceId")?.to_owned();
+                        if old_id != new_id {
+                            state.failure = Some("SESSION_CHANGED");
+                            return Err("SESSION_CHANGED");
+                        }
                         state.generation = next;
-                        state.session = session;
+                        state.session = replacement;
                     }
                     Err(error) => {
                         let reason = match error {
@@ -296,30 +278,15 @@ where
             }
             let replacement = state.session.clone();
             drop(state);
-            response = send(&replacement)?;
-            if let Some(reason) = crate::network::blocked(&response) {
-                self.state
-                    .lock()
-                    .map_err(|_| "CREDENTIAL_UNREADABLE")?
-                    .failure = Some(reason);
-                return Err(reason);
-            }
+            let result = send(&replacement);
+            self.terminal(None)?;
+            response = result?;
+            self.terminal(crate::network::blocked(&response))?;
             if expired(&response) {
-                self.state
-                    .lock()
-                    .map_err(|_| "CREDENTIAL_UNREADABLE")?
-                    .failure = Some("AUTH_EXPIRED");
-                return Err("AUTH_EXPIRED");
+                self.terminal(Some("AUTH_EXPIRED"))?;
             }
         }
-        if let Some(reason) = self
-            .state
-            .lock()
-            .map_err(|_| "CREDENTIAL_UNREADABLE")?
-            .failure
-        {
-            return Err(reason);
-        }
+        self.terminal(None)?;
         Ok(response)
     }
 }
@@ -415,7 +382,7 @@ mod tests {
             &serde_json::to_vec(&session).unwrap(),
         )
         .unwrap();
-        let barrier = std::sync::Barrier::new(2);
+        let arrival = (Mutex::new(0usize), std::sync::Condvar::new());
         let refreshes = std::sync::atomic::AtomicUsize::new(0);
         let transport = |operation, _: Option<&str>, headers: HeaderMap, _: Option<Vec<u8>>| {
             let (status, body) = match operation {
@@ -429,7 +396,19 @@ mod tests {
                 Operation::EpisodeGet
                     if headers["x-jike-access-token"] == "synthetic-old-access" =>
                 {
-                    barrier.wait();
+                    let mut count = arrival.0.lock().unwrap();
+                    *count += 1;
+                    arrival.1.notify_all();
+                    let (count, timeout) = arrival
+                        .1
+                        .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                            *count < 2
+                        })
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out() && *count == 2,
+                        "both reads must start concurrently"
+                    );
                     (401, json!({"code":401}))
                 }
                 Operation::EpisodeGet => (200, json!({"data":{"eid":"episode-1"}})),
@@ -459,6 +438,57 @@ mod tests {
             assert_eq!(second.join().unwrap(), 200);
         });
         assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replaced_login_is_not_used_for_original_request() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"device-before"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        struct Borrowed<'a>(&'a Store);
+        impl CredentialStore for Borrowed<'_> {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                self.0.load()
+            }
+            fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+                self.0.save(generation, bytes)
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                self.0.delete()
+            }
+        }
+        let calls = Mutex::new(0);
+        let client = AccountClient::new(dir.path(), Borrowed(&store), |operation, _, _, _| {
+            *calls.lock().unwrap() += 1;
+            assert!(matches!(operation, Operation::EpisodeGet));
+            coordination::logout(dir.path(), &store).unwrap();
+            let (generation, _) = coordination::snapshot(dir.path(), &store).unwrap();
+            let replacement = json!({"accessToken":"synthetic-other-access","refreshToken":"synthetic-other-refresh","deviceId":"device-after"});
+            coordination::commit(dir.path(), &store, generation, false, &serde_json::to_vec(&replacement).unwrap()).unwrap();
+            Ok(ApiResponse { status: 401, headers: HeaderMap::new(), body: br#"{"code":401}"#.to_vec() })
+        }).unwrap();
+        assert!(matches!(
+            client.request(Operation::EpisodeGet, Some("episode-1"), None),
+            Err("SESSION_CHANGED")
+        ));
+        assert!(matches!(
+            client.request(Operation::EpisodeGet, Some("episode-2"), None),
+            Err("SESSION_CHANGED")
+        ));
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[test]
@@ -518,16 +548,18 @@ mod tests {
             &serde_json::to_vec(&session).unwrap(),
         )
         .unwrap();
-        let client = AccountClient::new(dir.path(), store, |_, _, _, _| {
-            let mut headers = HeaderMap::new();
-            headers.insert("x-revision", HeaderValue::from_static("next"));
-            Ok(ApiResponse {
-                status: 409,
-                headers,
-                body: br#"{"action":"FIX"}"#.to_vec(),
+        let client =
+            AccountClient::new(dir.path(), store, |_, _, request_headers: HeaderMap, _| {
+                assert_eq!(request_headers["x-jike-device-name"], "xyz-axi");
+                let mut headers = HeaderMap::new();
+                headers.insert("x-revision", HeaderValue::from_static("next"));
+                Ok(ApiResponse {
+                    status: 409,
+                    headers,
+                    body: br#"{"action":"FIX"}"#.to_vec(),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         let response = client
             .request(Operation::PlaylistPatch, None, Some(b"{}".to_vec()))
             .unwrap();
