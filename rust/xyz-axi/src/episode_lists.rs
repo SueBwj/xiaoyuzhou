@@ -1,12 +1,12 @@
 use crate::{
     account::AccountClient,
-    account_reads::json_response,
     coordination::CredentialStore,
     cursor,
     network::{ApiResponse, Operation},
 };
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const DEFAULT_FIELDS: &[&str] = &["eid", "title", "podcast_title", "pub_date"];
 pub const ALLOWED_FIELDS: &[&str] = &[
@@ -24,27 +24,51 @@ fn row(
     episode: &Value,
     fields: &[&str],
     rank: Option<usize>,
+    strict: bool,
 ) -> Result<(Value, Option<String>), &'static str> {
     let obj = episode.as_object().ok_or("INVALID_RESPONSE")?;
-    for key in ["eid", "pid", "title", "pubDate", "description"] {
-        if obj.get(key).is_some_and(|v| !v.is_null() && !v.is_string()) {
+    for key in if strict {
+        &["eid", "pid", "title", "pubDate", "description"][..]
+    } else {
+        &["eid", "title"][..]
+    } {
+        if obj
+            .get(*key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
             return Err("INVALID_RESPONSE");
         }
     }
-    let podcast = obj
-        .get("podcast")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_object().ok_or("INVALID_RESPONSE"))
-        .transpose()?;
+    let podcast_value = obj.get("podcast").filter(|v| !v.is_null());
+    if strict && podcast_value.is_some_and(|v| !v.is_object()) {
+        return Err("INVALID_RESPONSE");
+    }
+    let podcast = podcast_value.and_then(Value::as_object);
+    if strict
+        && podcast.is_some_and(|p| {
+            ["pid", "title"]
+                .iter()
+                .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && !v.is_string()))
+        })
+    {
+        return Err("INVALID_RESPONSE");
+    }
+    if strict
+        && obj
+            .get("duration")
+            .is_some_and(|v| !v.is_null() && crate::stats::non_negative_integer(v).is_none())
+    {
+        return Err("INVALID_RESPONSE");
+    }
     let nested = podcast.and_then(|v| v.get("pid")).and_then(Value::as_str);
     let direct = obj.get("pid").and_then(Value::as_str);
-    if nested.is_some() && direct.is_some() && nested != direct {
+    if strict && nested.is_some() && direct.is_some() && nested != direct {
         return Err("INVALID_RESPONSE");
     }
     let raw = obj.get("description").and_then(Value::as_str);
-    let chars = raw.map(|s| s.chars().count()).unwrap_or(0);
+    let chars = raw.map(|s| s.graphemes(true).count()).unwrap_or(0);
     let preview =
-        raw.map(|s| crate::sanitize::plain_text(&s.chars().take(1000).collect::<String>()));
+        raw.map(|s| crate::sanitize::plain_text(&s.graphemes(true).take(1000).collect::<String>()));
     let eid = obj.get("eid").and_then(Value::as_str);
     let mut selected = serde_json::Map::new();
     for field in fields {
@@ -65,8 +89,7 @@ fn row(
             "pub_date" => json!(obj.get("pubDate").and_then(Value::as_str)),
             "duration_seconds" => json!(
                 obj.get("duration")
-                    .and_then(Value::as_i64)
-                    .filter(|n| *n >= 0)
+                    .and_then(crate::stats::non_negative_integer)
             ),
             "description" => json!(preview),
             "rank" => json!(rank),
@@ -82,6 +105,35 @@ fn row(
         None
     };
     Ok((Value::Object(selected), notice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_inbox_is_strict_and_recommendations_tolerate_optional_damage() {
+        let episode = json!({"eid":"ep-a", "title":"First episode", "podcast":{"title":42}, "duration":"invalid"});
+        assert!(
+            row(
+                &episode,
+                &["eid", "podcast_title", "duration_seconds"],
+                None,
+                true
+            )
+            .is_err()
+        );
+        let (result, _) = row(
+            &episode,
+            &["eid", "podcast_title", "duration_seconds"],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["eid"], "ep-a");
+        assert_eq!(result["podcast_title"], Value::Null);
+        assert_eq!(result["duration_seconds"], Value::Null);
+    }
 }
 
 pub fn inbox<S, T>(
@@ -104,12 +156,11 @@ where
     if let Some(value) = &initial {
         payload["loadMoreKey"] = value.clone();
     }
-    let response = client.request_checked(
+    let root = client.request_json(
         Operation::InboxList,
         None,
         Some(serde_json::to_vec(&payload).map_err(|_| "INVALID_REQUEST")?),
     )?;
-    let root = json_response(response)?;
     let data = root.get("data").ok_or("INVALID_RESPONSE")?;
     let (entries, next) = if let Some(entries) = data.as_array() {
         (entries, root.get("loadMoreKey"))
@@ -134,7 +185,7 @@ where
     let rows = entries
         .iter()
         .map(|entry| {
-            let (item, notice) = row(entry, fields, None)?;
+            let (item, notice) = row(entry, fields, None, true)?;
             if let Some(notice) = notice {
                 notices.push(notice);
             }
@@ -142,7 +193,10 @@ where
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
     if let Some(token) = &next {
-        notices.push(format!("xyz-axi inbox list --cursor {token}"));
+        notices.push(format!(
+            "xyz-axi inbox list --limit {limit} --fields {} --cursor {token}",
+            fields.join(",")
+        ));
     }
     if rows.is_empty() {
         notices.push("No subscription updates found".into());
@@ -151,7 +205,7 @@ where
         notices.push("Pagination stopped because the cursor repeated".into());
     }
     Ok(
-        json!({"source":"inbox","requested_limit":limit,"returned":rows.len(),"empty":rows.is_empty(),"has_more":next.is_some(),"next_cursor":next,"stop_reason":if repeated { "cursor_loop" } else if next.is_some() { "more_available" } else { "complete" },"rows":rows,"help":notices}),
+        json!({"source":"inbox","requested_limit":limit,"returned":rows.len(),"empty":rows.is_empty(),"description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()),"has_more":next.is_some(),"next_cursor":next,"stop_reason":if repeated { "cursor_loop" } else if next.is_some() { "more_available" } else { "complete" },"rows":rows,"help":notices}),
     )
 }
 
@@ -181,8 +235,7 @@ where
     let initial = initial.map(cursor::decode).transpose()?;
     let mut episodes: Vec<Value> = Vec::new();
     let (pages, stop, next) = if let Some(category) = category {
-        let root =
-            json_response(client.request_checked(Operation::TopListGet, Some(category), None)?)?;
+        let root = client.request_json(Operation::TopListGet, Some(category), None)?;
         let data = root
             .get("data")
             .and_then(Value::as_object)
@@ -217,11 +270,11 @@ where
             } else {
                 Operation::DiscoveryFeedList
             };
-            json_response(client.request_checked(
+            client.request_json(
                 operation,
                 None,
                 Some(serde_json::to_vec(&payload).map_err(|_| "INVALID_REQUEST")?),
-            )?)
+            )
         })?;
         for entry in &result.entries {
             if kind == "editor" {
@@ -299,7 +352,7 @@ where
         {
             continue;
         }
-        let (value, notice) = row(&episode, fields, category.map(|_| rows.len() + 1))?;
+        let (value, notice) = row(&episode, fields, category.map(|_| rows.len() + 1), false)?;
         if let Some(notice) = notice {
             notices.push(notice);
         }
@@ -307,7 +360,7 @@ where
     }
     if let Some(token) = &next {
         notices.push(format!(
-            "xyz-axi recommendations list --kind {kind} --cursor {token}"
+            "xyz-axi recommendations list --kind {kind} --max-pages {budget} --fields {} --cursor {token}", fields.join(",")
         ));
     }
     if rows.is_empty() {
@@ -317,6 +370,6 @@ where
         notices.push("Pagination stopped because the cursor repeated".into());
     }
     Ok(
-        json!({"source":"recommendations", "kind":kind, "pages_fetched":pages, "stop_reason":stop, "next_cursor":next, "returned":rows.len(), "rows":rows, "help":notices}),
+        json!({"source":"recommendations", "kind":kind, "pages_fetched":pages, "stop_reason":stop, "next_cursor":next, "empty":rows.is_empty(), "has_more":next.is_some(), "description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()), "returned":rows.len(), "rows":rows, "help":notices}),
     )
 }

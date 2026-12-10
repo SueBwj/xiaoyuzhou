@@ -6,13 +6,14 @@ publish = false
 
 [dependencies]
 serde_json = { version = "1", features = ["raw_value"] }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
+unicode-segmentation = "1"
 
 [dev-dependencies]
 quircs = "0.10"

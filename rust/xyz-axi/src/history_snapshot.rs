@@ -18,6 +18,58 @@ pub fn valid_fields(fields: &[&str]) -> bool {
             .all(|field| FIELDS.contains(field) && seen.insert(*field))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotInput {
+    schema_version: String,
+    exported_at: String,
+    records: RecordsInput,
+    metadata: Option<Box<serde_json::value::RawValue>>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordsInput {
+    play_history: Vec<HistoryInput>,
+    episode_progress: Vec<ProgressInput>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryInput {
+    eid: Option<String>,
+    pid: Option<String>,
+    title: Option<String>,
+    podcast_title: Option<String>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressInput {
+    eid: String,
+    record_status: String,
+    progress_seconds: Option<Value>,
+    field_states: Option<FieldsInput>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FieldsInput {
+    progress_seconds: String,
+}
+
+fn swift_integer(value: &Value) -> Option<i64> {
+    if let Some(value) = value.as_i64() {
+        return Some(value);
+    }
+    let number = value.as_f64()?;
+    if number.is_finite()
+        && number.fract() == 0.0
+        && number >= -9_223_372_036_854_775_808.0
+        && number < 9_223_372_036_854_775_808.0
+    {
+        Some(number as i64)
+    } else {
+        None
+    }
+}
+
 pub struct Snapshot {
     exported_at: String,
     history: Vec<Value>,
@@ -27,65 +79,49 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| "Invalid export JSON")?;
-        if value.get("schemaVersion").and_then(Value::as_str) != Some("1.0.0") {
+        let input: SnapshotInput =
+            serde_json::from_slice(bytes).map_err(|_| "Invalid export JSON")?;
+        if input.schema_version != "1.0.0" {
             return Err("Invalid or unsupported export JSON");
         }
-        let exported_at = value
-            .get("exportedAt")
-            .and_then(Value::as_str)
-            .ok_or("Invalid export JSON")?
-            .to_owned();
-        let records = value
-            .get("records")
-            .and_then(Value::as_object)
-            .ok_or("Invalid export JSON")?;
-        let history = records
-            .get("playHistory")
-            .and_then(Value::as_array)
-            .ok_or("Invalid export JSON")?
-            .clone();
-        let entries = records
-            .get("episodeProgress")
-            .and_then(Value::as_array)
-            .ok_or("Invalid export JSON")?;
-        if history.iter().any(|row| {
-            !row.is_object()
-                || ["eid", "pid", "title", "podcastTitle"].iter().any(|key| {
-                    row.get(*key)
-                        .is_some_and(|v| !v.is_null() && !v.is_string())
-                })
-        }) {
-            return Err("Invalid export JSON");
-        }
+        let exported_at = input.exported_at;
+        let history: Vec<Value> = input.records.play_history.into_iter().map(|row| json!({"eid":row.eid,"pid":row.pid,"title":row.title,"podcastTitle":row.podcast_title})).collect();
         let mut progress: HashMap<String, Vec<Value>> = HashMap::new();
-        for entry in entries {
-            let eid = entry
-                .get("eid")
-                .and_then(Value::as_str)
-                .ok_or("Invalid export JSON")?;
-            if entry.get("recordStatus").and_then(Value::as_str).is_none()
-                || entry
-                    .get("progressSeconds")
-                    .is_some_and(|v| !v.is_null() && v.as_i64().is_none())
-                || entry.get("fieldStates").is_some_and(|v| {
-                    !v.is_null() && v.get("progressSeconds").and_then(Value::as_str).is_none()
-                })
-            {
-                return Err("Invalid export JSON");
-            }
-            progress
-                .entry(eid.to_owned())
-                .or_default()
-                .push(entry.clone());
+        for entry in input.records.episode_progress {
+            let seconds = entry
+                .progress_seconds
+                .as_ref()
+                .map(|v| swift_integer(v).ok_or("Invalid export JSON"))
+                .transpose()?;
+            let eid = entry.eid;
+            let value = json!({"recordStatus":entry.record_status,"progressSeconds":seconds,"fieldStates":entry.field_states.map(|fields| json!({"progressSeconds":fields.progress_seconds}))});
+            progress.entry(eid).or_default().push(value);
         }
-        let source = value.pointer("/metadata/sources/playHistory");
+        let metadata: Option<Value> = input
+            .metadata
+            .and_then(|raw| serde_json::from_str(raw.get()).ok());
+        let source = metadata
+            .as_ref()
+            .and_then(|value| value.pointer("/sources/playHistory"));
         let coverage = if let Some(s) = source {
-            let rows = s.get("rowCount").and_then(Value::as_u64);
-            let pages = s.get("pagesSucceeded").and_then(Value::as_u64);
+            let rows = s
+                .get("rowCount")
+                .and_then(swift_integer)
+                .and_then(|v| u64::try_from(v).ok());
+            let pages = s
+                .get("pagesSucceeded")
+                .and_then(swift_integer)
+                .and_then(|v| u64::try_from(v).ok());
             let stop = s.get("stopReason").and_then(Value::as_str);
             let state = s.get("hasMoreState").and_then(Value::as_str);
-            if rows != Some(history.len() as u64) || pages.is_none() {
+            let valid_error = s
+                .get("error")
+                .is_none_or(|value| value.is_null() || value.is_object());
+            if !s.is_object()
+                || !valid_error
+                || rows != Some(history.len() as u64)
+                || pages.is_none()
+            {
                 "unknown"
             } else if stop == Some("exhausted")
                 && state == Some("exhausted")
@@ -259,6 +295,37 @@ mod tests {
         assert_eq!(summary["distinct_podcast_count"], 1);
         assert_eq!(summary["history_coverage"], "complete");
     }
+    #[test]
+    fn approved_snapshot_accepts_integral_decimal_and_rejects_wrong_shapes() {
+        let mut export: Value = serde_json::from_str(EXPORT).unwrap();
+        export["metadata"]["sources"]["playHistory"]["pagesSucceeded"] = json!(1.0);
+        export["metadata"]["sources"]["playHistory"]["rowCount"] = json!(4.0);
+        export["records"]["episodeProgress"][0]["progressSeconds"] = json!(0.0);
+        let snapshot = Snapshot::parse(&serde_json::to_vec(&export).unwrap()).unwrap();
+        let (rows, code) = snapshot.list(20, DEFAULT_FIELDS, false).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(rows["rows"][0]["progress_seconds"], 0);
+        export["records"]["episodeProgress"][0]["progressSeconds"] = json!(0.5);
+        assert!(Snapshot::parse(&serde_json::to_vec(&export).unwrap()).is_err());
+        export["records"]["episodeProgress"][0]["progressSeconds"] = json!(0);
+        export["records"]["episodeProgress"][0]["fieldStates"] = json!("bad");
+        assert!(Snapshot::parse(&serde_json::to_vec(&export).unwrap()).is_err());
+    }
+
+    #[test]
+    fn approved_snapshot_bad_source_error_is_unknown() {
+        let mut export: Value = serde_json::from_str(EXPORT).unwrap();
+        let source = &mut export["metadata"]["sources"]["playHistory"];
+        source["stopReason"] = json!("request_failed");
+        source["hasMoreState"] = json!("unknown");
+        source["hasMore"] = Value::Null;
+        source["error"] = json!("not an object");
+        let snapshot = Snapshot::parse(&serde_json::to_vec(&export).unwrap()).unwrap();
+        let (result, code) = snapshot.summary();
+        assert_eq!(code, 1);
+        assert_eq!(result["history_coverage"], "unknown");
+    }
+
     #[test]
     fn approved_snapshot_empty_and_unknown_coverage_are_explicit() {
         let value = json!({"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","records":{"playHistory":[],"episodeProgress":[]}});

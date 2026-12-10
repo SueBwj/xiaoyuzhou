@@ -1,6 +1,5 @@
 use crate::{
     account::AccountClient,
-    account_reads::json_response,
     coordination::CredentialStore,
     network::{ApiResponse, Operation},
 };
@@ -11,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 pub struct Progress {
     pub status: &'static str,
     pub seconds: Option<Value>,
+    pub played_at: Option<String>,
+    pub pid: Option<String>,
 }
 
 pub fn fetch<S, T>(
@@ -46,6 +47,8 @@ where
             Progress {
                 status: "rejected_anomaly",
                 seconds: None,
+                played_at: None,
+                pid: None,
             },
         );
     }
@@ -57,20 +60,20 @@ where
     ids.sort();
     for batch in ids.chunks(20) {
         let body = serde_json::to_vec(&json!({"eids":batch})).map_err(|_| "INVALID_REQUEST")?;
-        let response =
-            match client.request_checked(Operation::PlaybackProgressList, None, Some(body)) {
-                Ok(response) => json_response(response),
-                Err(
-                    error @ ("AUTH_EXPIRED"
-                    | "CHALLENGE_REQUIRED"
-                    | "FORBIDDEN"
-                    | "REFRESH_FAILED"
-                    | "SESSION_CHANGED"
-                    | "CREDENTIAL_UNREADABLE"
-                    | "CREDENTIAL_SAVE_FAILED"),
-                ) => return Err(error),
-                Err(error) => Err(error),
-            };
+        let response = match client.request_json(Operation::PlaybackProgressList, None, Some(body))
+        {
+            Ok(response) => Ok(response),
+            Err(
+                error @ ("AUTH_EXPIRED"
+                | "CHALLENGE_REQUIRED"
+                | "FORBIDDEN"
+                | "REFRESH_FAILED"
+                | "SESSION_CHANGED"
+                | "CREDENTIAL_UNREADABLE"
+                | "CREDENTIAL_SAVE_FAILED"),
+            ) => return Err(error),
+            Err(error) => Err(error),
+        };
         let rows = response
             .as_ref()
             .ok()
@@ -87,6 +90,8 @@ where
                     Progress {
                         status: "unverified_request_failed",
                         seconds: None,
+                        played_at: None,
+                        pid: None,
                     },
                 );
             }
@@ -116,14 +121,40 @@ where
                     Progress {
                         status: "rejected_anomaly",
                         seconds: None,
+                        played_at: None,
+                        pid: None,
                     },
                 );
                 continue;
             }
+            if row
+                .get("playedAt")
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+            {
+                complete = false;
+                result.insert(
+                    id.to_owned(),
+                    Progress {
+                        status: "rejected_anomaly",
+                        seconds: None,
+                        played_at: None,
+                        pid: None,
+                    },
+                );
+                continue;
+            }
+            let played_at = row
+                .get("playedAt")
+                .and_then(Value::as_str)
+                .map(crate::sanitize::plain_text);
             let (status, seconds) = match row.get("progress") {
                 None => ("missing", None),
                 Some(Value::Null) => ("explicit_null", None),
-                Some(value) if value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0) => {
+                Some(value)
+                    if value.as_f64().is_some_and(|n| {
+                        n.is_finite() && n >= 0.0 && n < 9_223_372_036_854_775_808.0
+                    }) =>
+                {
                     ("present", Some(value.clone()))
                 }
                 _ => {
@@ -131,7 +162,15 @@ where
                     ("rejected_anomaly", None)
                 }
             };
-            result.insert(id.to_owned(), Progress { status, seconds });
+            result.insert(
+                id.to_owned(),
+                Progress {
+                    status,
+                    seconds,
+                    played_at,
+                    pid: pid.map(str::to_owned),
+                },
+            );
         }
         for id in batch {
             if !seen.contains(id) {
@@ -140,6 +179,8 @@ where
                     Progress {
                         status: "not_returned",
                         seconds: None,
+                        played_at: None,
+                        pid: None,
                     },
                 );
             }

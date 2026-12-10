@@ -6,7 +6,7 @@ use crate::{
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
-pub fn json_response(response: ApiResponse) -> Result<Value, &'static str> {
+pub fn json_response(response: &ApiResponse) -> Result<Value, &'static str> {
     if !(200..300).contains(&response.status) {
         return Err("REQUEST_FAILED");
     }
@@ -14,12 +14,10 @@ pub fn json_response(response: ApiResponse) -> Result<Value, &'static str> {
     if !value.is_object() {
         return Err("INVALID_RESPONSE");
     }
-    if value.get("success").and_then(Value::as_bool) == Some(false)
-        || value
-            .get("code")
-            .and_then(Value::as_f64)
-            .is_some_and(|code| code != 0.0 && code != 200.0)
-    {
+    if !crate::account::status_fields_valid(&value) {
+        return Err("INVALID_RESPONSE");
+    }
+    if crate::account::service_failed(&value) {
         return Err("REQUEST_FAILED");
     }
     Ok(value)
@@ -56,8 +54,7 @@ where
             None => serde_json::json!({}),
         };
         let bytes = serde_json::to_vec(&payload).map_err(|_| "INVALID_REQUEST")?;
-        let root =
-            json_response(client.request_checked(Operation::PlaylistPull, None, Some(bytes))?)?;
+        let root = client.request_json(Operation::PlaylistPull, None, Some(bytes))?;
         let data = root
             .get("data")
             .and_then(Value::as_object)
@@ -125,7 +122,7 @@ where
         + Send
         + Sync,
 {
-    let profile = json_response(client.request_checked(Operation::ProfileGet, None, None)?)?;
+    let profile = client.request_json(Operation::ProfileGet, None, None)?;
     let uid = profile
         .pointer("/data/uid")
         .or_else(|| profile.pointer("/data/user/uid"))
@@ -134,7 +131,6 @@ where
         .map(str::trim)
         .filter(|uid| !uid.is_empty())
         .ok_or("INVALID_RESPONSE")?;
-    let response =
-        json_response(client.request_checked(Operation::UserStatsGet, Some(uid), None)?)?;
+    let response = client.request_json(Operation::UserStatsGet, Some(uid), None)?;
     crate::stats::snapshot(&response)
 }

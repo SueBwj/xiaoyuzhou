@@ -1,6 +1,5 @@
 use crate::{
     account::AccountClient,
-    account_reads::json_response,
     coordination::CredentialStore,
     network::{ApiResponse, Operation},
     progress_reads,
@@ -8,6 +7,42 @@ use crate::{
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+fn validated_episode(entry: &Value) -> Result<&serde_json::Map<String, Value>, &'static str> {
+    let episode = entry
+        .get("episode")
+        .and_then(Value::as_object)
+        .ok_or("INVALID_RESPONSE")?;
+    for key in ["eid", "pid", "title"] {
+        if episode
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err("INVALID_RESPONSE");
+        }
+    }
+    if episode
+        .get("podcast")
+        .is_some_and(|v| !v.is_null() && !v.is_object())
+        || episode
+            .get("duration")
+            .is_some_and(|v| !v.is_null() && crate::stats::non_negative_integer(v).is_none())
+        || episode
+            .get("isFinished")
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+    {
+        return Err("INVALID_RESPONSE");
+    }
+    let podcast = episode.get("podcast").and_then(Value::as_object);
+    if podcast.is_some_and(|p| {
+        ["pid", "title"]
+            .iter()
+            .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && !v.is_string()))
+    }) {
+        return Err("INVALID_RESPONSE");
+    }
+    Ok(episode)
+}
 
 pub fn list<S, T>(
     client: &AccountClient<S, T>,
@@ -24,7 +59,11 @@ where
     if !(1..=100).contains(&limit) {
         return Err("INVALID_LIMIT");
     }
-    let mut cursor = initial.map(str::to_owned);
+    let mut cursor = initial
+        .map(crate::cursor::decode)
+        .transpose()?
+        .map(|v| v.as_str().map(str::to_owned).ok_or("INVALID_CURSOR"))
+        .transpose()?;
     let mut seen = HashSet::new();
     if let Some(value) = &cursor {
         seen.insert(value.clone());
@@ -35,11 +74,11 @@ where
         let payload = cursor
             .as_ref()
             .map_or_else(|| json!({}), |v| json!({"loadMoreKey":v}));
-        let root = json_response(client.request_checked(
+        let root = client.request_json(
             Operation::HistoryList,
             None,
             Some(serde_json::to_vec(&payload).map_err(|_| "INVALID_REQUEST")?),
-        )?)?;
+        )?;
         let data = root.get("data").ok_or("INVALID_RESPONSE")?;
         let (entries, raw_cursor) = if let Some(entries) = data.as_array() {
             (entries, root.get("loadMoreKey"))
@@ -63,38 +102,8 @@ where
             return Err("INVALID_CURSOR");
         }
         for entry in entries {
-            let episode = entry
-                .get("episode")
-                .and_then(Value::as_object)
-                .ok_or("INVALID_RESPONSE")?;
-            for key in ["eid", "pid", "title"] {
-                if episode
-                    .get(key)
-                    .is_some_and(|v| !v.is_null() && !v.is_string())
-                {
-                    return Err("INVALID_RESPONSE");
-                }
-            }
-            if episode
-                .get("podcast")
-                .is_some_and(|v| !v.is_null() && !v.is_object())
-                || episode
-                    .get("duration")
-                    .is_some_and(|v| !v.is_null() && v.as_i64().is_none_or(|n| n < 0))
-                || episode
-                    .get("isFinished")
-                    .is_some_and(|v| !v.is_null() && !v.is_boolean())
-            {
-                return Err("INVALID_RESPONSE");
-            }
+            let episode = validated_episode(entry)?;
             let podcast = episode.get("podcast").and_then(Value::as_object);
-            if podcast.is_some_and(|p| {
-                ["pid", "title"]
-                    .iter()
-                    .any(|key| p.get(*key).is_some_and(|v| !v.is_null() && !v.is_string()))
-            }) {
-                return Err("INVALID_RESPONSE");
-            }
             let direct = episode.get("pid").and_then(Value::as_str);
             let nested = podcast.and_then(|p| p.get("pid")).and_then(Value::as_str);
             if direct.is_some() && nested.is_some() && direct != nested {
@@ -136,13 +145,34 @@ where
                 .and_then(|id| progress.get(id.trim()));
             row["progress_seconds"] = state.and_then(|p| p.seconds.clone()).unwrap_or(Value::Null);
             row["progress_status"] = json!(state.map(|p| p.status).unwrap_or("unknown"));
-            row["played_at"] = Value::Null;
+            row["played_at"] = state
+                .and_then(|p| p.played_at.as_ref())
+                .map_or(Value::Null, |v| json!(v));
+            for key in ["eid", "title", "podcast_title"] {
+                if let Some(text) = row.get(key).and_then(Value::as_str) {
+                    row[key] = json!(crate::sanitize::plain_text(text));
+                }
+            }
             row.as_object_mut().unwrap().remove("pid");
             row
         })
         .collect();
     let has_more = sliced || next.is_some();
-    let mut value = json!({"source":"account","returned":rows.len(),"has_more":has_more,"next_cursor":if sliced { None } else { next },"truncated":sliced,"history_coverage":if has_more { "partial" } else { "complete" },"progress_coverage":if complete { "complete" } else { "partial" },"rows":rows});
+    let output_cursor = if sliced || recent {
+        None
+    } else {
+        next.as_ref()
+            .map(|cursor| crate::cursor::encode(&json!(cursor)))
+            .transpose()?
+    };
+    let mut value = json!({"source":"account","returned":rows.len(),"has_more":has_more,"next_cursor":output_cursor,"truncated":sliced,"history_coverage":if has_more { "partial" } else { "complete" },"progress_coverage":if complete { "complete" } else { "partial" },"rows":rows});
+    if sliced {
+        value["help"] = json!(["Increase --limit to include the rest of this page"]);
+    } else if let Some(cursor) = output_cursor {
+        value["help"] = json!([format!(
+            "xyz-axi history list --limit {limit} --cursor {cursor}"
+        )]);
+    }
     if value["rows"].as_array().is_some_and(Vec::is_empty) {
         value["message"] = json!("No listening history found on this account");
     }
@@ -179,11 +209,11 @@ where
         let payload = cursor
             .as_ref()
             .map_or_else(|| json!({}), |v| json!({"loadMoreKey":v}));
-        let root = json_response(client.request_checked(
+        let root = client.request_json(
             Operation::HistoryList,
             None,
             Some(serde_json::to_vec(&payload).map_err(|_| "INVALID_REQUEST")?),
-        )?)?;
+        )?;
         let data = root.get("data").ok_or("INVALID_RESPONSE")?;
         let (entries, next) = if let Some(items) = data.as_array() {
             (items, root.get("loadMoreKey"))
@@ -207,10 +237,7 @@ where
             return Err("INVALID_CURSOR");
         }
         for entry in entries {
-            let episode = entry
-                .get("episode")
-                .and_then(Value::as_object)
-                .ok_or("INVALID_RESPONSE")?;
+            let episode = validated_episode(entry)?;
             let eid = episode
                 .get("eid")
                 .filter(|v| !v.is_null())

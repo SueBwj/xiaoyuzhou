@@ -8,6 +8,18 @@ pub trait CredentialStore {
     fn delete(&self) -> Result<bool, ()>;
 }
 
+impl<T: CredentialStore + ?Sized> CredentialStore for Box<T> {
+    fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+        (**self).load()
+    }
+    fn save(&self, generation: u64, secret: &[u8]) -> Result<(), ()> {
+        (**self).save(generation, secret)
+    }
+    fn delete(&self) -> Result<bool, ()> {
+        (**self).delete()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RefreshError {
     Storage,

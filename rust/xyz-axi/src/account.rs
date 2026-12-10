@@ -25,6 +25,28 @@ fn parse_session(bytes: &[u8]) -> Result<Value, &'static str> {
     Ok(value)
 }
 
+fn exact_service_401(text: &str) -> bool {
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => match text[index + 1..].parse::<i32>() {
+            Ok(exp) => (&text[..index], exp),
+            Err(_) => return false,
+        },
+        None => (text, 0),
+    };
+    if mantissa.starts_with('-') {
+        return false;
+    }
+    let fraction = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let significant = trimmed.trim_end_matches('0');
+    let trailing = trimmed.len() - significant.len();
+    significant == "401" && i64::from(exponent) - fraction as i64 + trailing as i64 == 0
+}
+
 fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
     if !write {
         if response.status == 401 {
@@ -32,6 +54,9 @@ fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
         }
         let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
         return Ok(value.get("code").and_then(Value::as_f64) == Some(401.0));
+    }
+    if response.status == 409 {
+        return Ok(false);
     }
     use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
     use serde_json::value::RawValue;
@@ -59,21 +84,16 @@ fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
     }
     let object: Unique = match serde_json::from_slice(&response.body) {
         Ok(value) => value,
-        Err(_) if response.status == 401 => return Err("AMBIGUOUS_RESPONSE"),
-        Err(_) => return Ok(false),
+        Err(_) => return Err("AMBIGUOUS_RESPONSE"),
     };
     let token = object.0.get("code").map(|value| value.get());
-    let explicit_code = token.is_some_and(|text| {
-        text == "401"
-            || text
-                .strip_prefix("401.")
-                .is_some_and(|fraction| !fraction.is_empty() && fraction.bytes().all(|b| b == b'0'))
-    });
+    let explicit_code = token.is_some_and(exact_service_401);
     let parsed: Value = serde_json::from_slice(&response.body).map_err(|_| "AMBIGUOUS_RESPONSE")?;
     let contradictory = parsed.get("success").and_then(Value::as_bool) == Some(true)
         || parsed.get("data").is_some_and(|data| !data.is_null());
     if response.status == 401 || explicit_code {
         if contradictory
+            || !status_fields_valid(&parsed)
             || (response.status == 401 && token.is_some() && !explicit_code)
             || (explicit_code && response.status != 401 && !(200..300).contains(&response.status))
         {
@@ -81,7 +101,29 @@ fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
         }
         return Ok(true);
     }
+    if (200..300).contains(&response.status)
+        && (service_failed(&parsed) || !status_fields_valid(&parsed))
+    {
+        return Err("REQUEST_FAILED");
+    }
     Ok(false)
+}
+
+pub fn status_fields_valid(value: &Value) -> bool {
+    value
+        .get("success")
+        .is_none_or(|v| v.is_null() || v.is_boolean())
+        && value
+            .get("code")
+            .is_none_or(|v| v.is_null() || v.is_number())
+}
+
+pub fn service_failed(value: &Value) -> bool {
+    value.get("success").and_then(Value::as_bool) == Some(false)
+        || value
+            .get("code")
+            .and_then(Value::as_f64)
+            .is_some_and(|code| code != 0.0 && code != 200.0)
 }
 
 fn refreshed<T>(transport: &mut T, bytes: &[u8]) -> Result<Vec<u8>, &'static str>
@@ -113,11 +155,8 @@ where
         return Err("REFRESH_FAILED");
     }
     let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    if body.get("success").and_then(Value::as_bool) == Some(false)
-        || body
-            .get("code")
-            .and_then(Value::as_f64)
-            .is_some_and(|v| v != 0.0 && v != 200.0)
+    if (!body.is_null() && (!body.is_object() || !status_fields_valid(&body)))
+        || service_failed(&body)
     {
         return Err("REFRESH_FAILED");
     }
@@ -154,8 +193,12 @@ where
         Err("NOT_LOGGED_IN") => return Ok((false, false)),
         Err(error) => return Err(error),
     };
-    let response = client.request_checked(Operation::ProfileGet, None, None)?;
-    let body = crate::account_reads::json_response(response).map_err(|_| "PROFILE_FAILED")?;
+    let body = client
+        .request_json(Operation::ProfileGet, None, None)
+        .map_err(|error| match error {
+            "REQUEST_FAILED" | "INVALID_RESPONSE" => "PROFILE_FAILED",
+            other => other,
+        })?;
     let uid = body
         .pointer("/data/uid")
         .or_else(|| body.pointer("/data/user/uid"))
@@ -216,7 +259,7 @@ where
         })
     }
 
-    fn terminal(&self, reason: Option<&'static str>) -> Result<(), &'static str> {
+    pub(crate) fn terminal(&self, reason: Option<&'static str>) -> Result<(), &'static str> {
         let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
         if state.failure.is_none() {
             state.failure = reason;
@@ -247,6 +290,17 @@ where
         Ok(current)
     }
 
+    pub fn request_json(
+        &self,
+        operation: Operation,
+        query: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Value, &'static str> {
+        let response = self.request(operation, query, body)?;
+        crate::account_reads::json_response(&response)
+    }
+
+    #[allow(dead_code)]
     pub fn request_checked(
         &self,
         operation: Operation,
@@ -254,22 +308,7 @@ where
         body: Option<Vec<u8>>,
     ) -> TransportResult {
         let response = self.request(operation, query, body)?;
-        if !(200..300).contains(&response.status) {
-            return Err("REQUEST_FAILED");
-        }
-        let value: Value =
-            serde_json::from_slice(&response.body).map_err(|_| "INVALID_RESPONSE")?;
-        if !value.is_object() {
-            return Err("INVALID_RESPONSE");
-        }
-        if value.get("success").and_then(Value::as_bool) == Some(false)
-            || value
-                .get("code")
-                .and_then(Value::as_f64)
-                .is_some_and(|code| code != 0.0 && code != 200.0)
-        {
-            return Err("REQUEST_FAILED");
-        }
+        crate::account_reads::json_response(&response)?;
         Ok(response)
     }
 
@@ -695,6 +734,66 @@ mod tests {
     }
 
     #[test]
+    fn replacement_after_refresh_is_not_replayed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Switching {
+            inner: Store,
+            loads: AtomicUsize,
+        }
+        impl CredentialStore for Switching {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                let loaded = self.inner.load()?;
+                if self.loads.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    Ok(loaded.map(|(generation, _)| (generation, serde_json::to_vec(&json!({"accessToken":"other-access","refreshToken":"other-refresh","deviceId":"other-device"})).unwrap())))
+                } else {
+                    Ok(loaded)
+                }
+            }
+            fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+                self.inner.save(generation, bytes)
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                self.inner.delete()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Switching {
+            inner: Store::default(),
+            loads: AtomicUsize::new(0),
+        };
+        let session = json!({"accessToken":"old-access","refreshToken":"old-refresh","deviceId":"original-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        store.loads.store(0, Ordering::SeqCst);
+        let calls = Mutex::new(Vec::new());
+        let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
+            calls.lock().unwrap().push(format!("{operation:?}"));
+            let body = match operation {
+                Operation::EpisodeGet => json!({"code":401}),
+                Operation::RefreshToken => json!({"x-jike-access-token":"new-access","x-jike-refresh-token":"new-refresh"}),
+                _ => panic!("unexpected operation"),
+            };
+            Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+        }).unwrap();
+        assert!(matches!(
+            client.request(Operation::EpisodeGet, Some("episode-1"), None),
+            Err("SESSION_CHANGED")
+        ));
+        assert_eq!(*calls.lock().unwrap(), ["EpisodeGet", "RefreshToken"]);
+    }
+
+    #[test]
     fn replaced_login_is_not_used_for_original_request() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -858,9 +957,18 @@ mod tests {
                     &serde_json::to_vec(&session).unwrap(),
                 )
                 .unwrap();
+                let payload = match operation {
+                    Operation::PlaylistPatch => br#"{"id":"request-1","base":"revision-1","ops":[{"action":"add","item":"ep-a","pos":0}]}"#.to_vec(),
+                    Operation::PlaybackProgressUpdate => br#"{"data":[{"pid":"show-a","eid":"ep-a","progress":12,"playedAt":"2026-01-01T10:30:00Z"}]}"#.to_vec(),
+                    _ => unreachable!(),
+                };
                 let calls = Mutex::new(0);
-                let client = AccountClient::new(dir.path(), store, |op, _, headers: HeaderMap, _: Option<Vec<u8>>| {
+                let writes = Mutex::new(Vec::new());
+                let client = AccountClient::new(dir.path(), store, |op, _, headers: HeaderMap, body: Option<Vec<u8>>| {
                     *calls.lock().unwrap() += 1;
+                    if !matches!(op, Operation::RefreshToken) {
+                        writes.lock().unwrap().push((headers["x-jike-device-id"].to_str().unwrap().to_owned(), headers["x-jike-access-token"].to_str().unwrap().to_owned(), body));
+                    }
                     let (status, body) = if matches!(op, Operation::RefreshToken) {
                         (200, json!({"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"}))
                     } else if headers["x-jike-access-token"] == "synthetic-old-access" {
@@ -870,12 +978,20 @@ mod tests {
                 }).unwrap();
                 assert_eq!(
                     client
-                        .request(operation, None, Some(b"{}".to_vec()))
+                        .request(operation, None, Some(payload.clone()))
                         .unwrap()
                         .status,
                     200
                 );
                 assert_eq!(*calls.lock().unwrap(), 3);
+                let writes = writes.lock().unwrap();
+                assert_eq!(writes.len(), 2);
+                assert_eq!(writes[0].0, "synthetic-device");
+                assert_eq!(writes[1].0, "synthetic-device");
+                assert_eq!(writes[0].1, "synthetic-old-access");
+                assert_eq!(writes[1].1, "synthetic-new-access");
+                assert_eq!(writes[0].2.as_deref(), Some(payload.as_slice()));
+                assert_eq!(writes[0].2, writes[1].2);
             }
         }
     }
@@ -884,6 +1000,14 @@ mod tests {
     fn write_retries_only_unambiguous_integral_401() {
         for (status, body, retry) in [
             (200, br#"{"code":401.0}"#.as_slice(), true),
+            (200, br#"{"code":4.01e2}"#.as_slice(), true),
+            (
+                200,
+                br#"{"code":401,"message":"session\u0020expired"}"#.as_slice(),
+                true,
+            ),
+            (200, br#"{"code":401,"\u0063ode":0}"#.as_slice(), false),
+            (200, br#"{"code":401,"success":"true"}"#.as_slice(), false),
             (200, br#"{"code":401.1}"#.as_slice(), false),
             (200, br#"{"code":"401"}"#.as_slice(), false),
             (200, br#"{"code":401.0000000000000001}"#.as_slice(), false),
@@ -928,6 +1052,11 @@ mod tests {
             let outcome = client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec()));
             if retry {
                 assert_eq!(outcome.unwrap().status, 200);
+            } else {
+                assert!(
+                    outcome.is_err(),
+                    "ambiguous response must not succeed: {body:?}"
+                );
             }
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -1042,7 +1171,7 @@ mod tests {
                 (3, Operation::ProfileGet) => (200, json!({"data":{"uid":"synthetic-uid"}})),
                 _ => panic!("unexpected request"),
             };
-            Ok(ApiResponse { status, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+            Ok(ApiResponse { status, headers: HeaderMap::new(), body: if calls == 1 { Vec::new() } else { serde_json::to_vec(&body).unwrap() } })
         }).unwrap();
         assert_eq!(result, (true, true));
         let (generation, bytes) = store.load().unwrap().unwrap();

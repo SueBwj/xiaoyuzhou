@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-fn non_negative_integer(value: &Value) -> Option<i64> {
+pub(crate) fn non_negative_integer(value: &Value) -> Option<i64> {
     if let Some(integer) = value.as_i64() {
         return (integer >= 0).then_some(integer);
     }

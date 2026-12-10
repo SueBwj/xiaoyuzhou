@@ -61,8 +61,176 @@ pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(windows)]
-pub fn read(_path: &Path) -> Result<Vec<u8>, &'static str> {
-    Err("Secure snapshot loading is unavailable on this platform")
+pub fn read(path: &Path) -> Result<Vec<u8>, &'static str> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::Component;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            handle: *mut *mut c_void,
+            access: u32,
+            attributes: *mut ObjectAttributes,
+            io_status: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            disposition: u32,
+            options: u32,
+            ea_buffer: *const c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+    const BACKUP_SEMANTICS: u32 = 0x02000000;
+    const OPEN_REPARSE_POINT: u32 = 0x00200000;
+    const REPARSE_ATTRIBUTE: u32 = 0x400;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "Cannot open input file")?
+            .join(path)
+    };
+    let mut parts = absolute.components();
+    let prefix = match parts.next() {
+        Some(Component::Prefix(p)) => p.as_os_str(),
+        _ => return Err("Cannot open input file"),
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err("Cannot open input file");
+    }
+    let mut root = std::path::PathBuf::from(prefix);
+    root.push("\\");
+    let mut directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(root)
+        .map_err(|_| "Cannot open input file")?;
+    let components: Vec<_> = parts.filter(|p| !matches!(p, Component::CurDir)).collect();
+    if components.is_empty() {
+        return Err("Input must be a regular file");
+    }
+    for (index, component) in components.iter().enumerate() {
+        let name = match component {
+            Component::Normal(name) => *name,
+            Component::ParentDir => std::ffi::OsStr::new(".."),
+            _ => return Err("Cannot open input file"),
+        };
+        let mut name: Vec<u16> = name.encode_wide().collect();
+        let length = name
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or("Cannot open input file")?;
+        if length == 0 || name.contains(&0) {
+            return Err("Cannot open input file");
+        }
+        let mut unicode = UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: directory.as_raw_handle().cast(),
+            object_name: &mut unicode,
+            attributes: 0x40,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut io = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut handle = std::ptr::null_mut();
+        let last = index + 1 == components.len();
+        // Relative handle lookups prevent a swapped path component from bypassing the reparse check.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                0x80000000 | 0x00100000,
+                &mut attributes,
+                &mut io,
+                std::ptr::null(),
+                0,
+                0x7,
+                1,
+                OPEN_REPARSE_POINT | 0x20 | if last { 0x40 } else { 0x1 },
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 || handle.is_null() {
+            return Err("Cannot open input file");
+        }
+        directory = unsafe { std::fs::File::from_raw_handle(handle.cast()) };
+        let metadata = directory
+            .metadata()
+            .map_err(|_| "Cannot inspect input file")?;
+        if metadata.file_attributes() & REPARSE_ATTRIBUTE != 0 {
+            return Err("Cannot open input file");
+        }
+        if last && (!metadata.is_file() || metadata.len() > LIMIT) {
+            return Err("Input must be a regular file no larger than 10 MiB");
+        }
+    }
+    let mut bytes = Vec::new();
+    directory
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read input file")?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Input exceeds 10 MiB");
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    #[test]
+    fn approved_snapshot_input_rejects_reparse_points_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let file = real.join("history.json");
+        std::fs::write(&file, b"{}").unwrap();
+        assert_eq!(read(&file).unwrap(), b"{}");
+        let file_link = dir.path().join("file-link");
+        let directory_link = dir.path().join("dir-link");
+        symlink_file(&file, &file_link).expect("create file reparse point");
+        symlink_dir(&real, &directory_link).expect("create directory reparse point");
+        assert!(read(&file_link).is_err());
+        assert!(read(&directory_link.join("history.json")).is_err());
+        let oversized = std::fs::File::create(real.join("large.json")).unwrap();
+        oversized.set_len(LIMIT + 1).unwrap();
+        assert!(read(&real.join("large.json")).is_err());
+    }
 }
 
 #[cfg(all(test, unix))]

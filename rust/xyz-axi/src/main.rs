@@ -68,7 +68,21 @@ fn error(message: String, help: &str, format: Format, code: &str, exit: u8) -> (
     )
 }
 
+type CliStore = Box<dyn coordination::CredentialStore + Send + Sync>;
+type CliTransport = Box<
+    dyn Fn(
+            network::Operation,
+            Option<&str>,
+            reqwest::header::HeaderMap,
+            Option<Vec<u8>>,
+        ) -> Result<network::ApiResponse, &'static str>
+        + Send
+        + Sync,
+>;
+type CliClient = account::AccountClient<CliStore, CliTransport>;
+
 trait AuthServices {
+    fn open_client(&mut self) -> Result<CliClient, &'static str>;
     fn login(&mut self, replace: bool) -> Result<(), &'static str>;
     fn status(&mut self) -> Result<(bool, bool), &'static str>;
     fn logout(&mut self) -> Result<bool, &'static str>;
@@ -76,6 +90,20 @@ trait AuthServices {
 
 struct NativeAuth;
 impl AuthServices for NativeAuth {
+    fn open_client(&mut self) -> Result<CliClient, &'static str> {
+        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
+        let send: CliTransport = Box::new(move |op, query, headers, body| {
+            transport
+                .send(op, query, headers, body)
+                .map_err(|_| "NETWORK_ERROR")
+        });
+        account::AccountClient::new(
+            &directory,
+            Box::new(credentials::NativeStore) as CliStore,
+            send,
+        )
+    }
     fn login(&mut self, replace: bool) -> Result<(), &'static str> {
         auth::live_login(replace)
     }
@@ -131,7 +159,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
         return (format!("{}\n", env!("CARGO_PKG_VERSION")), 0);
     }
     if remaining.is_empty() {
-        return home(format);
+        return home(format, services);
     }
     if remaining == ["auth"] {
         return error(
@@ -158,9 +186,38 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
         remaining.as_slice(),
         ["history", "--help" | "-h"] | ["history", "list" | "recent" | "summary", "--help" | "-h"]
     ) {
+        let (usage, options) = match remaining.get(1).copied() {
+            Some("list") => (
+                "xyz-axi history list [--input FILE] [--limit N] [--fields LIST] [--cursor TOKEN]",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--limit N: 1 to 100, default 20",
+                    "--fields LIST: choose output fields",
+                    "--cursor TOKEN: continue an account list",
+                ],
+            ),
+            Some("recent") => (
+                "xyz-axi history recent [--input FILE] [--fields LIST]",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--fields LIST: choose output fields",
+                ],
+            ),
+            Some("summary") => (
+                "xyz-axi history summary [--input FILE] [--max-pages N]",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--max-pages N: account page budget, default 2",
+                ],
+            ),
+            _ => (
+                "xyz-axi history <list|recent|summary>",
+                vec!["Use the subcommand help for its options"],
+            ),
+        };
         return (
             render(
-                &json!({"usage":"xyz-axi history <list|recent|summary> [--input FILE] [options]", "description":"Read account listening history or a local 1.0.0 snapshot", "options":["--input FILE: use a local export", "--limit N: list up to 100 entries (default 20)", "--fields LIST: choose output fields", "--cursor TOKEN: continue an account list", "--max-pages N: summary page budget (default 2)", "--format toon|json: select output format"], "examples":["xyz-axi history list", "xyz-axi history list --input export.json", "xyz-axi history summary"]}),
+                &json!({"usage":usage,"description":"Read account listening history or a local 1.0.0 snapshot","options":options,"examples":["xyz-axi history list","xyz-axi history list --input export.json"]}),
                 format,
             ),
             0,
@@ -172,22 +229,31 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if remaining.first() == Some(&"history")
         && matches!(remaining.get(1), Some(&"list" | &"recent" | &"summary"))
     {
-        return account_history(&remaining, format);
+        return account_history(&remaining, format, services);
     }
     if matches!(remaining.first(), Some(&"inbox" | &"recommendations")) {
-        return episode_list_command(&remaining, format);
+        return episode_list_command(&remaining, format, services);
     }
     if remaining.first() == Some(&"stats") {
-        return account_stats(&remaining, format);
+        return account_stats(&remaining, format, services);
+    }
+    if matches!(remaining.as_slice(), ["queue", "--help" | "-h"]) {
+        return (
+            render(
+                &json!({"usage":"xyz-axi queue list [--limit N] [--fields LIST]","description":"List the playback queue","examples":["xyz-axi queue list"]}),
+                format,
+            ),
+            0,
+        );
     }
     if remaining.first() == Some(&"queue") && remaining.get(1) == Some(&"list") {
-        return account_queue(&remaining, format);
+        return account_queue(&remaining, format, services);
     }
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
             "description": "Xiaoyuzhou command line interface",
-            "usage": "xyz-axi auth <login|status|logout> [options]",
-            "help": "Use xyz-axi auth --help for authentication commands"
+            "usage": "xyz-axi <auth|history|stats|queue|inbox|recommendations> [options]",
+            "help": "Use a command's --help for its options"
         }),
         ["auth", "--help"] | ["auth", "-h"] => json!({
             "description": "Manage Xiaoyuzhou authentication",
@@ -373,7 +439,41 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     (render(&value, format), 0)
 }
 
-fn home(format: Format) -> (String, u8) {
+fn account_error_hint(code: &str) -> &'static str {
+    match code {
+        "NOT_LOGGED_IN" => "Run xyz-axi auth login in a local terminal",
+        "AUTH_EXPIRED" | "REFRESH_FAILED" | "SESSION_CHANGED" => {
+            "Run xyz-axi auth login --replace to restore the session"
+        }
+        "CHALLENGE_REQUIRED" => {
+            "Complete verification in the official app, then run xyz-axi auth status"
+        }
+        "FORBIDDEN" => "Check account access in the official app before retrying",
+        "CREDENTIAL_UNREADABLE" | "CREDENTIAL_SAVE_FAILED" => {
+            "Check the system credential store; if the session is inconsistent, run xyz-axi auth logout"
+        }
+        _ => "Check the account service and run xyz-axi auth status",
+    }
+}
+
+fn current_guidance() -> String {
+    let text = include_str!("skill_guidance.md");
+    let start = text.find("Run `xyz-axi` with no arguments").unwrap_or(0);
+    let end = text
+        .find("Run `xyz-axi queue --help`")
+        .unwrap_or(text.len());
+    let safety = text
+        .find("Never pass credentials")
+        .map(|index| &text[index..])
+        .unwrap_or("");
+    format!(
+        "{}Run `xyz-axi queue list --help` for playback queue reads.\n{}",
+        text.get(start..end).unwrap_or(""),
+        safety
+    )
+}
+
+fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
     let bin = match std::env::current_exe() {
         Ok(path) => {
             let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -397,21 +497,11 @@ fn home(format: Format) -> (String, u8) {
         }
     };
     let result = (|| {
-        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
-        let client = match account::AccountClient::new(
-            &directory,
-            credentials::NativeStore,
-            |op, query, headers, body| {
-                transport
-                    .send(op, query, headers, body)
-                    .map_err(|_| "NETWORK_ERROR")
-            },
-        ) {
+        let client = match services.open_client() {
             Ok(client) => client,
             Err("NOT_LOGGED_IN") => {
                 return Ok(
-                    json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"not_logged_in", "authenticated":false, "help":"Run xyz-axi auth login in a local terminal", "guidance":include_str!("skill_guidance.md")}),
+                    json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"not_logged_in", "authenticated":false, "help":"Run xyz-axi auth login in a local terminal", "guidance":current_guidance()}),
                 );
             }
             Err(error) => return Err(error),
@@ -419,14 +509,39 @@ fn home(format: Format) -> (String, u8) {
         let (stats, queue, history) = std::thread::scope(|scope| {
             let stats = scope.spawn(|| account_reads::stats(&client));
             let queue = scope.spawn(|| account_reads::queue(&client, 1));
-            let history = scope.spawn(|| history_reads::list(&client, None, 3, false));
+            let history = scope.spawn(|| history_reads::list(&client, None, 3, true));
             (stats.join(), queue.join(), history.join())
         });
-        let (stats, stats_status) = stats.map_err(|_| "REQUEST_FAILED")??;
-        let queue = queue.map_err(|_| "REQUEST_FAILED")??;
-        let (history, history_status) = history.map_err(|_| "REQUEST_FAILED")??;
+        let stats = stats.unwrap_or(Err("REQUEST_FAILED"));
+        let queue = queue.unwrap_or(Err("REQUEST_FAILED"));
+        let history = history.unwrap_or(Err("REQUEST_FAILED"));
+        client.terminal(None)?;
+        if stats.is_err() && queue.is_err() && history.is_err() {
+            return Err(stats.err().unwrap_or("REQUEST_FAILED"));
+        }
+        let degraded = stats.as_ref().map_or(true, |(_, status)| *status != 0)
+            || queue.as_ref().map_or(true, |queue| queue.revision_changed)
+            || history.as_ref().map_or(true, |(_, status)| *status != 0);
+        let mut recent = history
+            .as_ref()
+            .ok()
+            .map(|(value, _)| value["rows"].clone())
+            .unwrap_or(Value::Null);
+        if let Some(rows) = recent.as_array_mut() {
+            for row in rows {
+                if let Some(row) = row.as_object_mut() {
+                    row.retain(|key, _| history_snapshot::DEFAULT_FIELDS.contains(&key.as_str()));
+                }
+            }
+        }
+        let total = stats.as_ref().ok().map(|(value, _)| value);
         Ok(
-            json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"authenticated", "authenticated":true, "total_played_seconds":stats["total_played_seconds"], "total_played_formatted":stats["total_played_formatted"], "queue_count":queue.ids.len(), "queue_has_more":queue.has_more, "recent_history":history["rows"], "degraded":stats_status != 0 || history_status != 0 || queue.revision_changed, "guidance":include_str!("skill_guidance.md")}),
+            json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"authenticated", "authenticated":true,
+            "total_played_seconds":total.map(|value| value["total_played_seconds"].clone()),
+            "total_played_formatted":total.map(|value| value["total_played_formatted"].clone()),
+            "queue_count":queue.as_ref().ok().map(|queue| queue.ids.len()),
+            "queue_has_more":queue.as_ref().ok().map(|queue| queue.has_more),
+            "recent_history":recent,"degraded":degraded,"guidance":current_guidance()}),
         )
     })();
     match result {
@@ -455,7 +570,7 @@ fn home(format: Format) -> (String, u8) {
         }
         Err(code) => error(
             "Home summary could not be read".into(),
-            "Check the account service and run xyz-axi auth status",
+            account_error_hint(code),
             format,
             code,
             1,
@@ -463,14 +578,18 @@ fn home(format: Format) -> (String, u8) {
     }
 }
 
-fn episode_list_command(args: &[&str], format: Format) -> (String, u8) {
+fn episode_list_command(
+    args: &[&str],
+    format: Format,
+    services: &mut impl AuthServices,
+) -> (String, u8) {
     let inbox = args[0] == "inbox";
     if (args.len() == 2 && matches!(args[1], "--help" | "-h"))
         || (args.len() == 3 && args[1] == "list" && matches!(args[2], "--help" | "-h"))
     {
         return (
             render(
-                &json!({"usage":if inbox { "xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields LIST]" } else { "xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields LIST]" }, "description":if inbox { "Read subscription updates" } else { "Read recommended episodes" }, "fields":episode_lists::ALLOWED_FIELDS,"default_fields":episode_lists::DEFAULT_FIELDS}),
+                &json!({"usage":if inbox { "xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields LIST]" } else { "xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields LIST]" }, "description":if inbox { "Read subscription updates" } else { "Read recommended episodes" }, "fields":episode_lists::ALLOWED_FIELDS.iter().copied().filter(|field| !inbox || *field != "rank").collect::<Vec<_>>(),"default_fields":episode_lists::DEFAULT_FIELDS}),
                 format,
             ),
             0,
@@ -550,17 +669,7 @@ fn episode_list_command(args: &[&str], format: Format) -> (String, u8) {
         return invalid("Invalid --fields".into());
     }
     let result = (|| {
-        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
-        let client = account::AccountClient::new(
-            &directory,
-            credentials::NativeStore,
-            |op, query, headers, body| {
-                transport
-                    .send(op, query, headers, body)
-                    .map_err(|_| "NETWORK_ERROR")
-            },
-        )?;
+        let client = services.open_client()?;
         if inbox {
             episode_lists::inbox(&client, limit.unwrap_or(20), cursor, &fields)
         } else {
@@ -577,11 +686,7 @@ fn episode_list_command(args: &[&str], format: Format) -> (String, u8) {
         Ok(value) => (render(&value, format), 0),
         Err(code) => error(
             "Episode list could not be read".into(),
-            if code == "NOT_LOGGED_IN" {
-                "Run xyz-axi auth login"
-            } else {
-                "Check the account service and run xyz-axi auth status"
-            },
+            account_error_hint(code),
             format,
             code,
             1,
@@ -589,7 +694,11 @@ fn episode_list_command(args: &[&str], format: Format) -> (String, u8) {
     }
 }
 
-fn account_history(args: &[&str], format: Format) -> (String, u8) {
+fn account_history(
+    args: &[&str],
+    format: Format,
+    services: &mut impl AuthServices,
+) -> (String, u8) {
     const DEFAULT: &[&str] = &["eid", "title", "podcast_title", "progress_seconds"];
     const ALLOWED: &[&str] = &[
         "eid",
@@ -639,7 +748,14 @@ fn account_history(args: &[&str], format: Format) -> (String, u8) {
                 Ok(n @ 1..=100) => limit = Some(n),
                 _ => return invalid("--limit requires 1 to 100".into()),
             },
-            "--cursor" if !recent && !summary && cursor.is_none() && !value.trim().is_empty() => {
+            "--cursor"
+                if !recent
+                    && !summary
+                    && cursor.is_none()
+                    && crate::cursor::decode(value)
+                        .ok()
+                        .is_some_and(|v| v.is_string()) =>
+            {
                 cursor = Some(value)
             }
             "--max-pages" if summary && max_pages.is_none() => match value.parse::<usize>() {
@@ -663,17 +779,7 @@ fn account_history(args: &[&str], format: Format) -> (String, u8) {
         return invalid("Invalid --fields".into());
     }
     let result = (|| {
-        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
-        let client = account::AccountClient::new(
-            &directory,
-            credentials::NativeStore,
-            |op, query, headers, body| {
-                transport
-                    .send(op, query, headers, body)
-                    .map_err(|_| "NETWORK_ERROR")
-            },
-        )?;
+        let client = services.open_client()?;
         if summary {
             history_reads::summary(&client, max_pages.unwrap_or(2))
         } else {
@@ -687,6 +793,14 @@ fn account_history(args: &[&str], format: Format) -> (String, u8) {
     })();
     match result {
         Ok((mut value, status)) => {
+            if let Some(token) = value.get("next_cursor").and_then(Value::as_str) {
+                value["help"] = json!([format!(
+                    "xyz-axi history list --limit {} --fields {} --cursor {}",
+                    limit.unwrap_or(20),
+                    fields.join(","),
+                    token
+                )]);
+            }
             if let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
                 for row in rows {
                     if let Some(obj) = row.as_object_mut() {
@@ -698,11 +812,7 @@ fn account_history(args: &[&str], format: Format) -> (String, u8) {
         }
         Err(code) => error(
             "Listening history could not be read".into(),
-            if code == "NOT_LOGGED_IN" {
-                "Run xyz-axi auth login"
-            } else {
-                "Check the account service and run xyz-axi auth status"
-            },
+            account_error_hint(code),
             format,
             code,
             1,
@@ -710,7 +820,7 @@ fn account_history(args: &[&str], format: Format) -> (String, u8) {
     }
 }
 
-fn account_queue(args: &[&str], format: Format) -> (String, u8) {
+fn account_queue(args: &[&str], format: Format, services: &mut impl AuthServices) -> (String, u8) {
     const DEFAULT: &[&str] = &["eid", "title", "podcast_title", "remaining_seconds"];
     const ALLOWED: &[&str] = &[
         "eid",
@@ -772,17 +882,7 @@ fn account_queue(args: &[&str], format: Format) -> (String, u8) {
         return invalid("Invalid --fields".into());
     }
     let result = (|| {
-        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
-        let client = account::AccountClient::new(
-            &directory,
-            credentials::NativeStore,
-            |op, query, headers, body| {
-                transport
-                    .send(op, query, headers, body)
-                    .map_err(|_| "NETWORK_ERROR")
-            },
-        )?;
+        let client = services.open_client()?;
         queue_reads::list(&client, limit.unwrap_or(20))
     })();
     match result {
@@ -798,11 +898,7 @@ fn account_queue(args: &[&str], format: Format) -> (String, u8) {
         }
         Err(code) => error(
             "Playback queue could not be read".into(),
-            if code == "NOT_LOGGED_IN" {
-                "Run xyz-axi auth login"
-            } else {
-                "Check the account service and run xyz-axi auth status"
-            },
+            account_error_hint(code),
             format,
             code,
             1,
@@ -810,7 +906,7 @@ fn account_queue(args: &[&str], format: Format) -> (String, u8) {
     }
 }
 
-fn account_stats(args: &[&str], format: Format) -> (String, u8) {
+fn account_stats(args: &[&str], format: Format, services: &mut impl AuthServices) -> (String, u8) {
     const DEFAULT: &[&str] = &[
         "source",
         "total_played_seconds",
@@ -830,7 +926,7 @@ fn account_stats(args: &[&str], format: Format) -> (String, u8) {
     if args == ["stats", "--help"] || args == ["stats", "-h"] {
         return (
             render(
-                &json!({"description":"Read account listening statistics", "usage":"xyz-axi stats [--fields LIST] [--format toon|json]", "fields":ALLOWED}),
+                &json!({"description":"Read account listening statistics", "usage":"xyz-axi stats [--fields LIST] [--format toon|json]", "fields":ALLOWED,"default_fields":DEFAULT,"examples":["xyz-axi stats","xyz-axi stats --fields total_played_seconds"]}),
                 format,
             ),
             0,
@@ -841,7 +937,10 @@ fn account_stats(args: &[&str], format: Format) -> (String, u8) {
         ["stats", "--fields", fields] => fields.split(',').collect(),
         _ => {
             return error(
-                "Unknown or unsupported stats argument".into(),
+                format!(
+                    "Unknown or unsupported stats argument: {}",
+                    args.get(1).unwrap_or(&"")
+                ),
                 "Valid flags: --fields, --format, --help",
                 format,
                 "VALIDATION_ERROR",
@@ -864,17 +963,7 @@ fn account_stats(args: &[&str], format: Format) -> (String, u8) {
         );
     }
     let result = (|| {
-        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
-        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
-        let client = account::AccountClient::new(
-            &directory,
-            credentials::NativeStore,
-            |op, query, headers, body| {
-                transport
-                    .send(op, query, headers, body)
-                    .map_err(|_| "NETWORK_ERROR")
-            },
-        )?;
+        let client = services.open_client()?;
         account_reads::stats(&client)
     })();
     match result {
@@ -887,11 +976,7 @@ fn account_stats(args: &[&str], format: Format) -> (String, u8) {
         }
         Err(code) => error(
             "Account statistics could not be read".into(),
-            if code == "NOT_LOGGED_IN" {
-                "Run xyz-axi auth login"
-            } else {
-                "Check the account service and run xyz-axi auth status"
-            },
+            account_error_hint(code),
             format,
             code,
             1,
@@ -903,7 +988,7 @@ fn local_history(args: &[&str], format: Format) -> (String, u8) {
     let invalid = |message: &str| {
         error(
             message.into(),
-            "Use xyz-axi history list --input <file> [--limit N] [--fields LIST]",
+            "Valid flags: --input, --limit (list only), --fields (list or recent), --format, --help",
             format,
             "VALIDATION_ERROR",
             2,
@@ -923,7 +1008,7 @@ fn local_history(args: &[&str], format: Format) -> (String, u8) {
             .copied()
             .filter(|v| !v.is_empty() && !v.starts_with("--"))
         else {
-            return invalid("Missing option value");
+            return invalid(&format!("Missing value for {}", args[index]));
         };
         match args[index] {
             "--input" if input.is_none() && !value.contains("://") => input = Some(value),
@@ -935,7 +1020,12 @@ fn local_history(args: &[&str], format: Format) -> (String, u8) {
                 limit = number;
                 limit_seen = true;
             }
-            _ => return invalid("Unknown or incompatible history option"),
+            _ => {
+                return invalid(&format!(
+                    "Unknown or incompatible history option: {}",
+                    args[index]
+                ));
+            }
         }
         index += 2;
     }
@@ -1013,8 +1103,13 @@ mod cli_tests {
     use super::*;
     struct MemoryAuth {
         active: bool,
+        client_calls: usize,
     }
     impl AuthServices for MemoryAuth {
+        fn open_client(&mut self) -> Result<CliClient, &'static str> {
+            self.client_calls += 1;
+            Err("NOT_LOGGED_IN")
+        }
         fn login(&mut self, replace: bool) -> Result<(), &'static str> {
             if self.active && !replace {
                 return Err("SESSION_EXISTS");
@@ -1041,7 +1136,10 @@ mod cli_tests {
             .unwrap()
             .join("history.json");
         std::fs::write(&path, br#"{"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":1,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"ep-a","title":"First episode"}],"episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":0,"fieldStates":{"progressSeconds":"present"}}]}}"#).unwrap();
-        let mut auth = MemoryAuth { active: false };
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
         let (output, code) = run(
             &args(&[
                 "history",
@@ -1060,11 +1158,194 @@ mod cli_tests {
         assert_eq!(value["rows"][0]["progress_seconds"], 0);
         assert_eq!(value["rows"][0].as_object().unwrap().len(), 4);
         assert!(!auth.active);
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_invalid_reads_do_not_open_account_services() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        for command in [
+            vec!["history", "list", "--fields", "bad"],
+            vec!["history", "list", "--cursor", "raw-server-cursor"],
+            vec!["inbox", "list", "--limit", "0"],
+            vec!["stats", "--bogus", "x"],
+        ] {
+            let (_, code) = run(&args(&command), false, &mut auth);
+            assert_eq!(code, 2, "{command:?}");
+        }
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_help_lists_available_commands_and_scoped_options() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (root, code) = run(&args(&["--help", "--format", "json"]), false, &mut auth);
+        assert_eq!(code, 0);
+        assert!(root.contains("recommendations"));
+        let (recent, code) = run(
+            &args(&["history", "recent", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(!recent.contains("--cursor"));
+        let (queue, code) = run(
+            &args(&["queue", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(queue.contains("queue list"));
+        let (inbox, code) = run(
+            &args(&["inbox", "list", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(!inbox.contains("rank"));
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_home_without_session_uses_no_transport() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (output, code) = run(&args(&["--format", "json"]), false, &mut auth);
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["status"], "not_logged_in");
+        assert_eq!(auth.client_calls, 1);
+    }
+
+    #[test]
+    fn approved_stats_cli_uses_ordered_requests_and_equivalent_formats() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Store(Arc<Mutex<Option<(u64, Vec<u8>)>>>);
+        impl coordination::CredentialStore for Store {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+                *self.0.lock().unwrap() = Some((generation, bytes.to_vec()));
+                Ok(())
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                Ok(self.0.lock().unwrap().take().is_some())
+            }
+        }
+        struct Fixture {
+            dir: tempfile::TempDir,
+            store: Store,
+            calls: Arc<Mutex<Vec<String>>>,
+            fail_profile: bool,
+        }
+        impl AuthServices for Fixture {
+            fn login(&mut self, _: bool) -> Result<(), &'static str> {
+                unreachable!()
+            }
+            fn status(&mut self) -> Result<(bool, bool), &'static str> {
+                unreachable!()
+            }
+            fn logout(&mut self) -> Result<bool, &'static str> {
+                unreachable!()
+            }
+            fn open_client(&mut self) -> Result<CliClient, &'static str> {
+                let calls = self.calls.clone();
+                let fail_profile = self.fail_profile;
+                let transport: CliTransport = Box::new(move |operation, query, _, _| {
+                    let body = match operation {
+                        network::Operation::ProfileGet => {
+                            calls.lock().unwrap().push("profile".into());
+                            if fail_profile {
+                                return Err("NETWORK_ERROR");
+                            }
+                            json!({"data":{"uid":"user-a"}})
+                        }
+                        network::Operation::UserStatsGet => {
+                            assert_eq!(query, Some("user-a"));
+                            calls.lock().unwrap().push("stats".into());
+                            json!({"data":{"totalPlayedSeconds":0,"subscriptionCount":3}})
+                        }
+                        network::Operation::PlaylistPull => {
+                            json!({"data":{"list":[],"sha":"rev-1"}})
+                        }
+                        network::Operation::HistoryList => json!({"data":[]}),
+                        _ => panic!("unexpected request"),
+                    };
+                    Ok(network::ApiResponse {
+                        status: 200,
+                        headers: reqwest::header::HeaderMap::new(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    })
+                });
+                account::AccountClient::new(
+                    self.dir.path(),
+                    Box::new(self.store.clone()) as CliStore,
+                    transport,
+                )
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store(Arc::new(Mutex::new(None)));
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut auth = Fixture {
+            dir,
+            store,
+            calls: calls.clone(),
+            fail_profile: false,
+        };
+        let (output, status) = run(&args(&["stats", "--format", "json"]), false, &mut auth);
+        assert_eq!(status, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["total_played_seconds"], 0);
+        assert_eq!(value["total_played_status"], "present");
+        let (toon, status) = run(&args(&["stats"]), false, &mut auth);
+        assert_eq!(status, 0);
+        assert!(toon.contains("total_played_seconds: 0"));
+        assert!(toon.contains("total_played_status: present"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["profile", "stats", "profile", "stats"]
+        );
+        auth.fail_profile = true;
+        let (output, status) = run(&args(&["--format", "json"]), false, &mut auth);
+        assert_eq!(status, 0);
+        let home: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(home["degraded"], true);
+        assert_eq!(home["total_played_seconds"], Value::Null);
+        assert_eq!(home["queue_count"], 0);
+        assert_eq!(home["recent_history"], json!([]));
     }
 
     #[test]
     fn replacement_and_logout_are_structured() {
-        let mut auth = MemoryAuth { active: true };
+        let mut auth = MemoryAuth {
+            active: true,
+            client_calls: 0,
+        };
         let (rejected, code) = run(
             &args(&["auth", "login", "--format", "json"]),
             true,

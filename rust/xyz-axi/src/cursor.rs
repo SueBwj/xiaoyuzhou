@@ -6,7 +6,11 @@ pub fn encode(cursor: &Value) -> Result<String, &'static str> {
         return Err("INVALID_CURSOR");
     }
     let bytes = serde_json::to_vec(cursor).map_err(|_| "INVALID_CURSOR")?;
-    Ok(format!("cur1:{}", URL_SAFE_NO_PAD.encode(bytes)))
+    let encoded = URL_SAFE_NO_PAD.encode(bytes);
+    if encoded.len() > 8192 {
+        return Err("INVALID_CURSOR");
+    }
+    Ok(format!("cur1:{encoded}"))
 }
 
 pub fn decode(token: &str) -> Result<Value, &'static str> {
