@@ -1,15 +1,15 @@
 use serde_json::{Value, json};
 use std::{
-    fs,
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-// Platform implementations must verify ownership, permissions and file identity before enabling a binding.
+// Implementations must verify ownership, permissions and stable identity before enabling a binding.
 pub trait Trust {
     fn registry(&self, directory: &Path) -> bool;
-    fn project(&self, directory: &Path) -> bool;
-    fn executable(&self, executable: &Path) -> bool;
+    fn project_identity(&self, directory: &Path) -> Option<String>;
+    fn executable_identity(&self, executable: &Path) -> Option<String>;
 }
 
 pub struct DisabledTrust;
@@ -17,11 +17,11 @@ impl Trust for DisabledTrust {
     fn registry(&self, _: &Path) -> bool {
         false
     }
-    fn project(&self, _: &Path) -> bool {
-        false
+    fn project_identity(&self, _: &Path) -> Option<String> {
+        None
     }
-    fn executable(&self, _: &Path) -> bool {
-        false
+    fn executable_identity(&self, _: &Path) -> Option<String> {
+        None
     }
 }
 
@@ -30,7 +30,7 @@ fn checked_paths(
     project: &Path,
     executable: &Path,
     trust: &impl Trust,
-) -> Result<(PathBuf, PathBuf, PathBuf), &'static str> {
+) -> Result<(PathBuf, PathBuf, PathBuf, String, String), &'static str> {
     let registry = registry.canonicalize().map_err(|_| "UNTRUSTED_BINDING")?;
     let project = project.canonicalize().map_err(|_| "UNTRUSTED_BINDING")?;
     let executable = executable.canonicalize().map_err(|_| "UNTRUSTED_BINDING")?;
@@ -40,12 +40,77 @@ fn checked_paths(
         || registry.starts_with(&project)
         || executable.starts_with(&project)
         || !trust.registry(&registry)
-        || !trust.project(&project)
-        || !trust.executable(&executable)
     {
         return Err("UNTRUSTED_BINDING");
     }
-    Ok((registry, project, executable))
+    let project_id = trust
+        .project_identity(&project)
+        .filter(|id| !id.is_empty())
+        .ok_or("UNTRUSTED_BINDING")?;
+    let executable_id = trust
+        .executable_identity(&executable)
+        .filter(|id| !id.is_empty())
+        .ok_or("UNTRUSTED_BINDING")?;
+    Ok((registry, project, executable, project_id, executable_id))
+}
+
+fn open_read(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    options.open(path)
+}
+
+fn read_record(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
+    let file = match open_read(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("INVALID_BINDING"),
+    };
+    let meta = file.metadata().map_err(|_| "INVALID_BINDING")?;
+    if !meta.is_file() {
+        return Err("INVALID_BINDING");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() != 1
+        {
+            return Err("INVALID_BINDING");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("INVALID_BINDING");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "INVALID_BINDING")?;
+    if bytes.len() > 4096 {
+        return Err("INVALID_BINDING");
+    }
+    Ok(Some(bytes))
+}
+
+fn record_path(registry: &Path, project: &Path) -> PathBuf {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in project.to_string_lossy().as_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    registry.join(format!("binding-{hash:016x}.json"))
 }
 
 pub fn register(
@@ -54,47 +119,104 @@ pub fn register(
     executable: &Path,
     trust: &impl Trust,
 ) -> Result<PathBuf, &'static str> {
-    let (registry, project, executable) = checked_paths(registry, project, executable, trust)?;
+    let (registry, project, executable, project_id, executable_id) =
+        checked_paths(registry, project, executable, trust)?;
     let project = project.to_str().ok_or("UNTRUSTED_BINDING")?;
     let executable = executable.to_str().ok_or("UNTRUSTED_BINDING")?;
-    let data = serde_json::to_vec(&json!({"version":1,"project":project,"executable":executable}))
-        .map_err(|_| "INVALID_BINDING")?;
-    let path = registry.join(format!("{}.json", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
+    let data = serde_json::to_vec(&json!({"version":1,"project":project,"executable":executable,"project_identity":project_id,"executable_identity":executable_id})).map_err(|_| "INVALID_BINDING")?;
+    if data.len() > 4096 {
+        return Err("INVALID_BINDING");
+    }
+    let path = record_path(&registry, Path::new(project));
+    let mut lock_options = OpenOptions::new();
+    lock_options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        lock_options.custom_flags(0x00200000);
+    }
+    let lock = lock_options
+        .open(registry.join("binding.lock"))
+        .map_err(|_| "BINDING_WRITE_FAILED")?;
+    let meta = lock.metadata().map_err(|_| "BINDING_WRITE_FAILED")?;
+    if !meta.is_file() {
+        return Err("BINDING_WRITE_FAILED");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() != 1
+        {
+            return Err("BINDING_WRITE_FAILED");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("BINDING_WRITE_FAILED");
+        }
+    }
+    lock.lock().map_err(|_| "BINDING_WRITE_FAILED")?;
+    if let Some(existing) = read_record(&path)? {
+        if existing == data {
+            return Ok(path);
+        }
+        let old: Value = serde_json::from_slice(&existing).map_err(|_| "INVALID_BINDING")?;
+        if old.get("project").and_then(Value::as_str) != Some(project) {
+            return Err("BINDING_CONFLICT");
+        }
+    }
+    let temp = registry.join(format!(".binding-{}", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let mut file = options.open(&path).map_err(|_| "BINDING_WRITE_FAILED")?;
-    if file.write_all(&data).and_then(|_| file.sync_all()).is_err() {
-        let _ = fs::remove_file(&path);
-        return Err("BINDING_WRITE_FAILED");
+    let result = (|| {
+        let mut file = options.open(&temp).map_err(|_| "BINDING_WRITE_FAILED")?;
+        file.write_all(&data)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "BINDING_WRITE_FAILED")?;
+        drop(file);
+        fs::rename(&temp, &path).map_err(|_| "BINDING_WRITE_FAILED")?;
+        Ok(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    Ok(path)
+    result
 }
 
 pub fn resolve(registry: &Path, record: &Path, cwd: &Path, trust: &impl Trust) -> Option<PathBuf> {
     let registry = registry.canonicalize().ok()?;
-    if !trust.registry(&registry)
-        || record.parent()? != registry
-        || !fs::symlink_metadata(record).ok()?.file_type().is_file()
-    {
+    if !trust.registry(&registry) || record.parent()? != registry {
         return None;
     }
-    let metadata = fs::metadata(record).ok()?;
-    if metadata.len() > 4096 {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&fs::read(record).ok()?).ok()?;
-    if value.as_object()?.len() != 3 || value.get("version")?.as_u64()? != 1 {
+    let value: Value = serde_json::from_slice(&read_record(record).ok()??).ok()?;
+    if value.as_object()?.len() != 5 || value.get("version")?.as_u64()? != 1 {
         return None;
     }
     let project = Path::new(value.get("project")?.as_str()?);
     let executable = Path::new(value.get("executable")?.as_str()?);
-    let (_, project, executable) = checked_paths(&registry, project, executable, trust).ok()?;
-    if cwd.canonicalize().ok()? != project {
+    let (_, project, executable, project_id, executable_id) =
+        checked_paths(&registry, project, executable, trust).ok()?;
+    if cwd.canonicalize().ok()? != project
+        || record_path(&registry, &project) != record
+        || value.get("project_identity")?.as_str()? != project_id
+        || value.get("executable_identity")?.as_str()? != executable_id
+    {
         return None;
     }
     Some(executable)

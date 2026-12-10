@@ -8,18 +8,22 @@ use std::{
 struct FixtureTrust {
     allowed: Cell<bool>,
     registry: PathBuf,
-    project: PathBuf,
-    executable: PathBuf,
 }
 impl Trust for FixtureTrust {
     fn registry(&self, path: &Path) -> bool {
         self.allowed.get() && path == self.registry
     }
-    fn project(&self, path: &Path) -> bool {
-        self.allowed.get() && path == self.project
+    fn project_identity(&self, path: &Path) -> Option<String> {
+        self.allowed
+            .get()
+            .then(|| fs::read_to_string(path.join("fixture-identity")).ok())
+            .flatten()
     }
-    fn executable(&self, path: &Path) -> bool {
-        self.allowed.get() && path == self.executable
+    fn executable_identity(&self, path: &Path) -> Option<String> {
+        self.allowed
+            .get()
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
     }
 }
 
@@ -33,17 +37,22 @@ fn project_binding_requires_explicit_registration_and_current_trust() {
     for path in [&registry, &project, &other] {
         fs::create_dir(path).unwrap();
     }
-    fs::write(&executable, "inert fixture").unwrap();
+    fs::write(project.join("fixture-identity"), "original project").unwrap();
+    fs::write(&executable, "original inert executable").unwrap();
     let trust = FixtureTrust {
         allowed: Cell::new(true),
         registry: registry.canonicalize().unwrap(),
-        project: project.canonicalize().unwrap(),
-        executable: executable.canonicalize().unwrap(),
     };
     assert!(register(&project, &project, &executable, &trust).is_err());
     assert!(register(&registry, &project, &executable, &DisabledTrust).is_err());
     let record = register(&registry, &project, &executable, &trust).unwrap();
-    assert!(fs::read_dir(&project).unwrap().next().is_none());
+    let before = fs::read(&record).unwrap();
+    assert_eq!(
+        register(&registry, &project, &executable, &trust).unwrap(),
+        record
+    );
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
     assert_eq!(
         resolve(&registry, &record, &project, &trust),
         Some(executable.canonicalize().unwrap())
@@ -52,10 +61,39 @@ fn project_binding_requires_explicit_registration_and_current_trust() {
     trust.allowed.set(false);
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
     trust.allowed.set(true);
-    fs::write(
-        &record,
-        r#"{"version":1,"project":"invalid","executable":"invalid","extra":true}"#,
-    )
-    .unwrap();
+    fs::write(&executable, "replacement inert executable").unwrap();
     assert_eq!(resolve(&registry, &record, &project, &trust), None);
+    fs::write(&executable, "original inert executable").unwrap();
+    fs::rename(&project, temp.path().join("old-checkout")).unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("fixture-identity"), "replacement project").unwrap();
+    assert_eq!(resolve(&registry, &record, &project, &trust), None);
+    fs::write(&record, vec![b'x'; 4097]).unwrap();
+    assert_eq!(resolve(&registry, &record, &project, &trust), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn binding_record_symlink_is_never_read_or_replaced() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let registry = temp.path().join("private");
+    let project = temp.path().join("checkout");
+    let executable = temp.path().join("fixture");
+    fs::create_dir(&registry).unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("fixture-identity"), "project").unwrap();
+    fs::write(&executable, "inert").unwrap();
+    let trust = FixtureTrust {
+        allowed: Cell::new(true),
+        registry: registry.canonicalize().unwrap(),
+    };
+    let record = register(&registry, &project, &executable, &trust).unwrap();
+    let target = temp.path().join("target");
+    fs::write(&target, "untouched").unwrap();
+    fs::remove_file(&record).unwrap();
+    symlink(&target, &record).unwrap();
+    assert_eq!(resolve(&registry, &record, &project, &trust), None);
+    assert!(register(&registry, &project, &executable, &trust).is_err());
+    assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
 }
