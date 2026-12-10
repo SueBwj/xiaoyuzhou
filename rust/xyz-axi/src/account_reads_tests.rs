@@ -100,3 +100,274 @@ fn approved_reads_reject_http_and_application_failures() {
         Err("INVALID_RESPONSE")
     );
 }
+
+#[test]
+fn approved_progress_reads_batch_twenty_and_preserve_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let sizes = Mutex::new(Vec::new());
+    let client = AccountClient::new(
+        dir.path(),
+        store,
+        |operation, _, _: HeaderMap, body: Option<Vec<u8>>| {
+            assert!(matches!(operation, Operation::PlaybackProgressList));
+            let input: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            let ids = input["eids"].as_array().unwrap();
+            sizes.lock().unwrap().push(ids.len());
+            let rows: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"eid":id,"pid":"show-a","progress":0}))
+                .collect();
+            Ok(ApiResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: serde_json::to_vec(&json!({"data":rows})).unwrap(),
+            })
+        },
+    )
+    .unwrap();
+    let episodes: Vec<_> = (0..21)
+        .map(|i| (format!("episode-{i:02}"), Some("show-a".to_owned())))
+        .collect();
+    let (values, complete) = crate::progress_reads::fetch(&client, &episodes).unwrap();
+    assert!(complete);
+    assert_eq!(*sizes.lock().unwrap(), vec![20, 1]);
+    assert_eq!(values["episode-00"].status, "present");
+    assert_eq!(values["episode-00"].seconds, Some(json!(0)));
+}
+
+#[test]
+fn approved_queue_pull_detects_cursor_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let calls = Mutex::new(0);
+    let client = AccountClient::new(
+        dir.path(),
+        store,
+        |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
+            assert!(matches!(operation, Operation::PlaylistPull));
+            let mut count = calls.lock().unwrap();
+            *count += 1;
+            let body = if *count == 1 {
+                json!({"data":{"list":["ep-a","ep-b"],"sha":"rev-1"},"loadMoreKey":"page-2"})
+            } else {
+                json!({"data":{"list":["ep-b","ep-c"],"sha":"rev-1"},"loadMoreKey":"page-2"})
+            };
+            Ok(ApiResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        account_reads::queue(&client, 5),
+        Err("INVALID_CURSOR")
+    ));
+    assert_eq!(*calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn approved_queue_list_resolves_metadata_and_remaining_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, query: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
+        let body = match operation {
+            Operation::PlaylistPull => json!({"data":{"list":["ep-a","ep-b"],"sha":"rev-1"}}),
+            Operation::EpisodeGet => json!({"data":{"eid":query.unwrap(),"title":"Episode","duration":120,"podcast":{"pid":"show-a","title":"A show"}}}),
+            Operation::PlaybackProgressList => json!({"data":[{"eid":"ep-a","pid":"show-a","progress":30},{"eid":"ep-b","pid":"show-a","progress":0}]}),
+            _ => panic!("unexpected operation"),
+        };
+        Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+    }).unwrap();
+    let (value, status) = crate::queue_reads::list(&client, 20).unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(value["rows"][0]["eid"], "ep-a");
+    assert_eq!(value["rows"][0]["remaining_seconds"], 90);
+    assert_eq!(value["rows"][1]["remaining_seconds"], 120);
+}
+
+#[test]
+fn approved_account_history_joins_progress_and_preserves_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
+        let body = match operation {
+            Operation::HistoryList => json!({"data":[{"episode":{"eid":"ep-a","title":"First episode","podcast":{"pid":"show-a","title":"A show"}}}]}),
+            Operation::PlaybackProgressList => json!({"data":[{"eid":"ep-a","pid":"show-a","progress":0}]}),
+            _ => panic!("unexpected operation"),
+        };
+        Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+    }).unwrap();
+    let (value, status) = crate::history_reads::list(&client, None, 20, false).unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(value["rows"][0]["eid"], "ep-a");
+    assert_eq!(value["rows"][0]["progress_seconds"], 0);
+    assert_eq!(value["rows"][0]["progress_status"], "present");
+    assert_eq!(value["history_coverage"], "complete");
+}
+
+#[test]
+fn approved_account_history_summary_counts_distinct_and_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
+        assert!(matches!(operation, Operation::HistoryList));
+        Ok(ApiResponse { status: 200, headers: HeaderMap::new(), body: serde_json::to_vec(&json!({"data":[{"episode":{"eid":"ep-a","pid":"show-a"}},{"episode":{"eid":"ep-a","pid":"show-a"}},{"episode":{"eid":"ep-b"}}]})).unwrap() })
+    }).unwrap();
+    let (result, status) = crate::history_reads::summary(&client, 2).unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(result["distinct_episode_count"], 2);
+    assert_eq!(result["duplicate_episode_id_count"], 1);
+    assert_eq!(result["distinct_podcast_count"], 1);
+    assert_eq!(result["missing_podcast_id_count"], 1);
+}
+
+#[test]
+fn approved_inbox_reports_description_length_and_actionable_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, _: Option<Vec<u8>>| {
+        assert!(matches!(operation, Operation::InboxList));
+        let body = json!({"data":[{"eid":"ep-a","title":"First episode","description":"音".repeat(1001)}],"loadMoreKey":{"skip":20}});
+        Ok(ApiResponse { status:200, headers:HeaderMap::new(), body:serde_json::to_vec(&body).unwrap() })
+    }).unwrap();
+    let result = crate::episode_lists::inbox(&client, 20, None, &["eid", "description"]).unwrap();
+    assert_eq!(result["rows"][0]["description_total_characters"], 1001);
+    assert_eq!(
+        result["rows"][0]["description"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        1000
+    );
+    assert_eq!(result["next_cursor"], "cur1:eyJza2lwIjoyMH0");
+    assert_eq!(result["help"][0], "xyz-axi episode view ep-a --full");
+    assert_eq!(
+        result["help"][1],
+        "xyz-axi inbox list --cursor cur1:eyJza2lwIjoyMH0"
+    );
+}
+
+#[test]
+fn approved_recommendations_support_five_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let client = AccountClient::new(dir.path(), store, |operation, query: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
+        let episode = json!({"eid":"ep-a","title":"First episode"});
+        let body = match operation {
+            Operation::TopListGet => json!({"data":{"category":query.unwrap(),"targetType":"EPISODE","items":[{"item":episode}]}}),
+            Operation::EditorPickList => json!({"data":[{"picks":[{"episode":episode}]}]}),
+            Operation::DiscoveryFeedList => json!({"data":[{"type":"DISCOVERY_PICK","data":{"episode":episode}}]}),
+            _ => panic!("unexpected operation"),
+        };
+        Ok(ApiResponse { status:200, headers:HeaderMap::new(), body:serde_json::to_vec(&body).unwrap() })
+    }).unwrap();
+    for kind in ["hot", "trending", "new", "editor", "for-you"] {
+        let result =
+            crate::episode_lists::recommendations(&client, kind, None, 1, &["eid", "title"])
+                .unwrap();
+        assert_eq!(result["rows"][0]["eid"], "ep-a");
+        assert_eq!(result["kind"], kind);
+    }
+}

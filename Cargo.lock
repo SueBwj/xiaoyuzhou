@@ -2512,6 +2512,7 @@ dependencies = [
 name = "xyz-axi"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "core-foundation",
  "keyring",
@@ -2523,6 +2524,7 @@ dependencies = [
  "rustls",
  "security-framework",
  "security-framework-sys",
+ "serde",
  "serde_json",
  "tempfile",
  "url",

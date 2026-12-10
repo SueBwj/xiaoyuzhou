@@ -10,6 +10,14 @@ const FIELDS: &[&str] = &[
 ];
 pub const DEFAULT_FIELDS: &[&str] = &["eid", "title", "podcast_title", "progress_seconds"];
 
+pub fn valid_fields(fields: &[&str]) -> bool {
+    let mut seen = HashSet::new();
+    !fields.is_empty()
+        && fields
+            .iter()
+            .all(|field| FIELDS.contains(field) && seen.insert(*field))
+}
+
 pub struct Snapshot {
     exported_at: String,
     history: Vec<Value>,
@@ -41,7 +49,13 @@ impl Snapshot {
             .get("episodeProgress")
             .and_then(Value::as_array)
             .ok_or("Invalid export JSON")?;
-        if history.iter().any(|row| !row.is_object()) {
+        if history.iter().any(|row| {
+            !row.is_object()
+                || ["eid", "pid", "title", "podcastTitle"].iter().any(|key| {
+                    row.get(*key)
+                        .is_some_and(|v| !v.is_null() && !v.is_string())
+                })
+        }) {
             return Err("Invalid export JSON");
         }
         let mut progress: HashMap<String, Vec<Value>> = HashMap::new();
@@ -50,7 +64,14 @@ impl Snapshot {
                 .get("eid")
                 .and_then(Value::as_str)
                 .ok_or("Invalid export JSON")?;
-            if entry.get("recordStatus").and_then(Value::as_str).is_none() {
+            if entry.get("recordStatus").and_then(Value::as_str).is_none()
+                || entry
+                    .get("progressSeconds")
+                    .is_some_and(|v| !v.is_null() && v.as_i64().is_none())
+                || entry.get("fieldStates").is_some_and(|v| {
+                    !v.is_null() && v.get("progressSeconds").and_then(Value::as_str).is_none()
+                })
+            {
                 return Err("Invalid export JSON");
             }
             progress
@@ -106,13 +127,7 @@ impl Snapshot {
         fields: &[&str],
         exact: bool,
     ) -> Result<(Value, u8), &'static str> {
-        let mut seen = HashSet::new();
-        if !(1..=100).contains(&limit)
-            || fields.is_empty()
-            || fields
-                .iter()
-                .any(|field| !FIELDS.contains(field) || !seen.insert(*field))
-        {
+        if !(1..=100).contains(&limit) || !valid_fields(fields) {
             return Err("Invalid history fields or limit");
         }
         let rows: Vec<Value> = self

@@ -25,30 +25,44 @@ fn parse_session(bytes: &[u8]) -> Result<Value, &'static str> {
     Ok(value)
 }
 
-fn expired(response: &ApiResponse) -> Result<bool, &'static str> {
-    use serde_json::value::RawValue;
-    let object: std::collections::BTreeMap<String, Box<RawValue>> =
-        match serde_json::from_slice(&response.body) {
-            Ok(value) => value,
-            Err(_) if response.status == 401 => return Err("AMBIGUOUS_RESPONSE"),
-            Err(_) => return Ok(false),
-        };
-    // Escaped or duplicate keys cannot establish an unambiguous service rejection.
-    if response.body.contains(&b'\\')
-        || response
-            .body
-            .windows(6)
-            .filter(|part| *part == b"\"code\"")
-            .count()
-            > 1
-    {
-        return if response.status == 401 {
-            Err("AMBIGUOUS_RESPONSE")
-        } else {
-            Ok(false)
-        };
+fn expired(response: &ApiResponse, write: bool) -> Result<bool, &'static str> {
+    if !write {
+        if response.status == 401 {
+            return Ok(true);
+        }
+        let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        return Ok(value.get("code").and_then(Value::as_f64) == Some(401.0));
     }
-    let token = object.get("code").map(|value| value.get());
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+    struct Unique(std::collections::BTreeMap<String, Box<RawValue>>);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct UniqueVisitor;
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object with unique keys")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+                    let mut values = std::collections::BTreeMap::new();
+                    while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
+                        if values.insert(key, value).is_some() {
+                            return Err(serde::de::Error::custom("duplicate key"));
+                        }
+                    }
+                    Ok(Unique(values))
+                }
+            }
+            deserializer.deserialize_map(UniqueVisitor)
+        }
+    }
+    let object: Unique = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(_) if response.status == 401 => return Err("AMBIGUOUS_RESPONSE"),
+        Err(_) => return Ok(false),
+    };
+    let token = object.0.get("code").map(|value| value.get());
     let explicit_code = token.is_some_and(|text| {
         text == "401"
             || text
@@ -102,8 +116,8 @@ where
     if body.get("success").and_then(Value::as_bool) == Some(false)
         || body
             .get("code")
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v != 0 && v != 200)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v != 0.0 && v != 200.0)
     {
         return Err("REFRESH_FAILED");
     }
@@ -216,6 +230,23 @@ where
         }
     }
 
+    fn retry_session(&self, expected: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.terminal(None)?;
+        let (_, current) = coordination::load_session(&self.directory, &self.store)
+            .map_err(|_| "CREDENTIAL_UNREADABLE")?;
+        let Some(current) = current else {
+            self.terminal(Some("SESSION_CHANGED"))?;
+            unreachable!();
+        };
+        let expected_id = field(&parse_session(expected)?, "deviceId")?.to_owned();
+        let current_id = field(&parse_session(&current)?, "deviceId")?.to_owned();
+        if expected_id != current_id {
+            self.terminal(Some("SESSION_CHANGED"))?;
+        }
+        self.terminal(None)?;
+        Ok(current)
+    }
+
     pub fn request_checked(
         &self,
         operation: Operation,
@@ -234,8 +265,8 @@ where
         if value.get("success").and_then(Value::as_bool) == Some(false)
             || value
                 .get("code")
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code != 0 && code != 200)
+                .and_then(Value::as_f64)
+                .is_some_and(|code| code != 0.0 && code != 200.0)
         {
             return Err("REQUEST_FAILED");
         }
@@ -291,7 +322,13 @@ where
         self.terminal(None)?;
         let mut response = result?;
         self.terminal(crate::network::blocked(&response))?;
-        if expired(&response)? {
+        if expired(
+            &response,
+            matches!(
+                operation,
+                Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
+            ),
+        )? {
             let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
             while state.refreshing && state.failure.is_none() {
                 state = self
@@ -363,19 +400,27 @@ where
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let result = send(&replacement);
+                let current = self.retry_session(&replacement)?;
+                let result = send(&current);
                 self.terminal(None)?;
                 response = result?;
             } else {
                 let replacement = state.session.clone();
                 drop(state);
                 self.terminal(None)?;
-                let result = send(&replacement);
+                let current = self.retry_session(&replacement)?;
+                let result = send(&current);
                 self.terminal(None)?;
                 response = result?;
             }
             self.terminal(crate::network::blocked(&response))?;
-            if expired(&response)? {
+            if expired(
+                &response,
+                matches!(
+                    operation,
+                    Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
+                ),
+            )? {
                 self.terminal(Some("AUTH_EXPIRED"))?;
             }
         }

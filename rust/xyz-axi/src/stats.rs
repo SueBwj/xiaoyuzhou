@@ -1,5 +1,21 @@
 use serde_json::{Value, json};
 
+fn non_negative_integer(value: &Value) -> Option<i64> {
+    if let Some(integer) = value.as_i64() {
+        return (integer >= 0).then_some(integer);
+    }
+    let number = value.as_f64()?;
+    if number.is_finite()
+        && number >= 0.0
+        && number.fract() == 0.0
+        && number < 9_223_372_036_854_775_808.0
+    {
+        Some(number as i64)
+    } else {
+        None
+    }
+}
+
 pub fn snapshot(root: &Value) -> Result<(Value, u8), &'static str> {
     let data = root
         .get("data")
@@ -8,12 +24,12 @@ pub fn snapshot(root: &Value) -> Result<(Value, u8), &'static str> {
     let (seconds, status) = match data.get("totalPlayedSeconds") {
         None => (None, "missing"),
         Some(Value::Null) => (None, "explicit_null"),
-        Some(value) => match value.as_i64().filter(|v| *v >= 0) {
+        Some(value) => match non_negative_integer(value) {
             Some(value) => (Some(value), "present"),
             None => (None, "invalid_value"),
         },
     };
-    let count = |field: &str| data.get(field).and_then(Value::as_i64).filter(|n| *n >= 0);
+    let count = |field: &str| data.get(field).and_then(non_negative_integer);
     Ok((
         json!({
             "source": "account",
@@ -50,5 +66,13 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(invalid["total_played_status"], "invalid_value");
         assert_eq!(invalid["total_played_seconds"], Value::Null);
+        let (integral, code) =
+            snapshot(&json!({"data":{"totalPlayedSeconds":12.0,"subscriptionCount":0.0}})).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(integral["total_played_seconds"], 12);
+        assert_eq!(integral["subscription_count"], 0);
+        let (fraction, code) = snapshot(&json!({"data":{"totalPlayedSeconds":12.5}})).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(fraction["total_played_status"], "invalid_value");
     }
 }
