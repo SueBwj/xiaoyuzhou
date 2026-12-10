@@ -24,6 +24,10 @@ mod hooks_path_tests;
 #[cfg(test)]
 mod hooks_tests;
 #[allow(dead_code)]
+mod local_binding;
+#[cfg(test)]
+mod local_binding_tests;
+#[allow(dead_code)]
 mod network;
 #[cfg(test)]
 mod network_tests;
