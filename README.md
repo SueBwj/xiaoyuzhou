@@ -9,6 +9,15 @@ swift build
 swift test
 ```
 
+The Rust workspace is a parallel implementation under development. It currently covers the CLI foundation and authentication, not the full command set; the Swift executable remains the complete implementation until cutover. Build and test the Rust workspace separately with:
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --locked
+```
+
+The Rust authentication store is separate from the Swift store, so switching implementations requires a new login. Offline tests use synthetic sessions rather than system credentials.
+
 ## AXI interface
 
 The package targets macOS 14 or later.
