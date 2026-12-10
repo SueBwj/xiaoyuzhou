@@ -14,6 +14,16 @@ mod history_reads;
 #[allow(dead_code)]
 mod history_snapshot;
 #[allow(dead_code)]
+mod hook_files;
+#[cfg(test)]
+mod hook_files_tests;
+#[allow(dead_code)]
+mod hooks;
+#[cfg(test)]
+mod hooks_path_tests;
+#[cfg(test)]
+mod hooks_tests;
+#[allow(dead_code)]
 mod network;
 #[cfg(test)]
 mod network_tests;
@@ -37,12 +47,14 @@ mod stats;
 mod terminal;
 mod tokens;
 mod toon;
+#[cfg(test)]
+mod toon_tests;
 #[allow(dead_code)]
 mod writes;
 #[cfg(test)]
-mod writes_tests;
+mod writes_adapter_tests;
 #[cfg(test)]
-mod toon_tests;
+mod writes_tests;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -172,6 +184,79 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     }
     if remaining.is_empty() {
         return home(format, services);
+    }
+    if remaining == ["--xyz-axi-ambient-context"] {
+        let args = if matches!(format, Format::Json) {
+            vec!["--format".to_owned(), "json".to_owned()]
+        } else {
+            vec![]
+        };
+        return run(&args, terminal, services);
+    }
+    if remaining.starts_with(&["setup", "hooks"]) {
+        let args = &remaining[2..];
+        if args == ["--help"] || args == ["-h"] {
+            return (
+                render(
+                    &json!({"usage":"xyz-axi setup hooks [install|status|uninstall] [--scope user|project]", "description":"Manage opt-in session integrations"}),
+                    format,
+                ),
+                0,
+            );
+        }
+        let (action, scope) = match args {
+            [] | ["install"] => (hooks::Action::Install, "user"),
+            ["status"] => (hooks::Action::Status, "user"),
+            ["uninstall"] => (hooks::Action::Uninstall, "user"),
+            ["--scope", scope] | ["install", "--scope", scope]
+                if ["user", "project"].contains(scope) =>
+            {
+                (hooks::Action::Install, *scope)
+            }
+            ["status", "--scope", scope] if ["user", "project"].contains(scope) => {
+                (hooks::Action::Status, *scope)
+            }
+            ["uninstall", "--scope", scope] if ["user", "project"].contains(scope) => {
+                (hooks::Action::Uninstall, *scope)
+            }
+            _ => {
+                let unknown = args
+                    .iter()
+                    .find(|arg| arg.starts_with('-') && !["--scope", "--help", "-h"].contains(arg));
+                let message = unknown.map_or_else(
+                    || "Invalid hooks arguments".to_owned(),
+                    |arg| format!("Unknown flag: {}", arg.split('=').next().unwrap_or("--")),
+                );
+                return error(
+                    message,
+                    "Valid flags: --scope user|project, --format toon|json, --help. Use xyz-axi setup hooks [install|status|uninstall]",
+                    format,
+                    "VALIDATION_ERROR",
+                    2,
+                );
+            }
+        };
+        let result = (|| {
+            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok_or("HOME_UNAVAILABLE")?;
+            let project = std::env::current_dir().map_err(|_| "CONFIG_READ_FAILED")?;
+            let exe = std::env::current_exe().map_err(|_| "EXECUTABLE_UNAVAILABLE")?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let executable = hooks::executable_path(&exe, &path)?;
+            let paths =
+                hooks::config_paths(std::path::Path::new(&home), &project, scope == "project");
+            hook_files::execute(action, &paths, &executable)
+        })();
+        return match result {
+            Ok(value) => (render(&value, format), 0),
+            Err(code) => error(
+                "Session integration could not be updated".into(),
+                "Check client configuration and run xyz-axi setup hooks status",
+                format,
+                code,
+                1,
+            ),
+        };
     }
     if remaining == ["auth"] {
         return error(

@@ -19,5 +19,9 @@ jobs:
           python-version: '3.x'
       - run: python scripts/skill.py --check
       - run: python scripts/test_skill.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --experimental-vm-modules scripts/test_hook_plugin.mjs
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked --release

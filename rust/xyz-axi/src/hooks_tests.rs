@@ -1,0 +1,72 @@
+use crate::hooks::{self, Action};
+use serde_json::json;
+
+#[test]
+fn managed_hook_install_is_idempotent_and_repairs_path() {
+    let existing = json!({"model":"example","hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"other-tool"}]}]}});
+    let (installed, changed) = hooks::edit_json(&existing, Action::Install, "xyz-axi").unwrap();
+    assert!(changed);
+    assert_eq!(
+        installed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "other-tool"
+    );
+    let (again, changed) = hooks::edit_json(&installed, Action::Install, "xyz-axi").unwrap();
+    assert!(!changed);
+    assert_eq!(again, installed);
+    let (repaired, changed) =
+        hooks::edit_json(&installed, Action::Install, "'/new path/xyz-axi'").unwrap();
+    assert!(changed);
+    assert_eq!(
+        repaired["hooks"]["SessionStart"][1]["hooks"][0]["command"],
+        "'/new path/xyz-axi' --xyz-axi-ambient-context"
+    );
+    let (removed, changed) = hooks::edit_json(&repaired, Action::Uninstall, "").unwrap();
+    assert!(changed);
+    assert_eq!(removed, existing);
+}
+
+#[test]
+fn codex_features_preserve_other_configuration_and_reject_invalid_toml() {
+    let source = "model = \"example\"\n\n[features]\nother = true\nhooks = false\n";
+    let (updated, changed) = hooks::edit_codex_config(source).unwrap();
+    assert!(changed);
+    assert!(updated.contains("other = true"));
+    assert!(updated.contains("hooks = true"));
+    assert!(!hooks::edit_codex_config(&updated).unwrap().1);
+    assert!(hooks::edit_codex_config("[features\n").is_err());
+}
+
+#[test]
+fn broken_hook_shape_is_not_overwritten() {
+    let bad = json!({"hooks":{"SessionStart":"bad"}});
+    assert!(hooks::edit_json(&bad, Action::Install, "xyz-axi").is_err());
+    let empty = json!({"hooks":{"SessionStart":[{"matcher":"other", "hooks":[]}]}});
+    let (unchanged, changed) = hooks::edit_json(&empty, Action::Uninstall, "").unwrap();
+    assert!(!changed);
+    assert_eq!(unchanged, empty);
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_session_hook_invokes_context_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("fixture tool");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nprintf 'synthetic home context\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = hooks::shell_command(executable.to_str().unwrap()).unwrap();
+    let (settings, _) = hooks::edit_json(&json!({}), Action::Install, &command).unwrap();
+    let hook = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let output = std::process::Command::new("sh")
+        .args(["-c", hook])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"synthetic home context\n");
+}

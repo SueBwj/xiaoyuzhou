@@ -23,13 +23,17 @@ impl Transport for Fixture {
         body: Option<Value>,
     ) -> Result<Response, &'static str> {
         let mut reply = self.replies.pop_front().expect("unexpected request");
-        if reply.1.pointer("/data/kind") == Some(&json!("ACK")) {
+        if reply
+            .1
+            .pointer("/data/kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("ACK")
+            && reply.1.pointer("/data/id").is_none()
+        {
             reply.1["data"]["id"] = body.as_ref().unwrap()["id"].clone();
         }
         self.calls.push((operation, query.map(str::to_owned), body));
-        if reply.0 == 401 {
-            return Err("AUTH_EXPIRED");
-        }
         Ok(Response {
             status: reply.0,
             body: reply.1,
@@ -53,6 +57,12 @@ fn queue_retries_conflict_and_verifies_readback() {
         page(json!(["episode-1", "other"]), "third"),
     ]);
     let result = writes::queue(&mut f, "add", "episode-1").unwrap();
+    assert!(matches!(f.calls[0].0, Operation::PlaylistPull));
+    assert!(matches!(f.calls[1].0, Operation::PlaylistPatch));
+    assert!(matches!(f.calls[2].0, Operation::PlaylistPull));
+    assert!(matches!(f.calls[3].0, Operation::PlaylistPatch));
+    assert!(matches!(f.calls[4].0, Operation::PlaylistPull));
+    assert!(f.calls.iter().all(|call| call.1.is_none()));
     assert_eq!(result["attempts"], 2);
     assert_eq!(result["verified"], true);
     assert_eq!(f.calls[1].2.as_ref().unwrap()["base"], "first");
@@ -113,7 +123,13 @@ fn progress_validates_and_sends_episode_pid_and_local_timestamp() {
         writes::parse_progress(&["episode-1", "--seconds", "120"]).unwrap(),
         ("episode-1", 120)
     );
+    assert_eq!(
+        writes::parse_progress(&["--seconds", "120", "episode-1"]).unwrap(),
+        ("episode-1", 120)
+    );
     for args in [
+        vec!["-episode", "--seconds", "1"],
+        vec!["_episode", "--seconds", "1"],
         vec!["episode-1", "--seconds", "-1"],
         vec!["episode-1", "--seconds", "1.5"],
         vec!["episode-1", "--seconds", "9223372036854775808"],
@@ -129,6 +145,10 @@ fn progress_validates_and_sends_episode_pid_and_local_timestamp() {
         (200, json!({"success":true})),
     ]);
     let result = writes::progress(&mut f, "episode-1", 120, "2026-12-10T02:30:00-08:00").unwrap();
+    assert!(matches!(f.calls[0].0, Operation::EpisodeGet));
+    assert_eq!(f.calls[0].1.as_deref(), Some("episode-1"));
+    assert!(matches!(f.calls[1].0, Operation::PlaybackProgressUpdate));
+    assert_eq!(f.calls[1].1, None);
     assert_eq!(result["progress_seconds"], 120);
     assert_eq!(
         f.calls[1].2.as_ref().unwrap(),
@@ -137,7 +157,7 @@ fn progress_validates_and_sends_episode_pid_and_local_timestamp() {
 }
 
 #[test]
-fn mutation_401_is_not_replayed() {
+fn domain_does_not_retry_terminal_auth_errors() {
     let mut queue = Fixture::new(vec![page(json!([]), "one"), (401, json!({}))]);
     assert_eq!(
         writes::queue(&mut queue, "add", "episode-1").unwrap_err(),
@@ -171,6 +191,14 @@ fn queue_rejects_cursor_loops_and_unmatched_acknowledgements() {
         writes::queue(&mut looped, "add", "episode-1").unwrap_err(),
         "CURSOR_ANOMALY"
     );
+    let mut wrong_id = Fixture::new(vec![
+        page(json!([]), "one"),
+        (200, json!({"data":{"kind":"ACK","id":"wrong","sha":"two"}})),
+    ]);
+    assert_eq!(
+        writes::queue(&mut wrong_id, "add", "episode-1").unwrap_err(),
+        "INVALID_RESPONSE"
+    );
     let mut missing_sha = Fixture::new(vec![
         page(json!([]), "one"),
         (200, json!({"data":{"kind":"ACK"}})),
@@ -179,4 +207,60 @@ fn queue_rejects_cursor_loops_and_unmatched_acknowledgements() {
         writes::queue(&mut missing_sha, "add", "episode-1").unwrap_err(),
         "INVALID_RESPONSE"
     );
+}
+
+#[test]
+fn service_errors_precede_conflict_retries_and_success() {
+    let mut challenged = Fixture::new(vec![page(json!([]), "one"), (409, json!({"code":1003.0}))]);
+    assert_eq!(
+        writes::queue(&mut challenged, "add", "episode-1").unwrap_err(),
+        "CHALLENGE_REQUIRED"
+    );
+    assert_eq!(challenged.calls.len(), 2);
+    let mut progress = Fixture::new(vec![
+        (200, json!({"data":{"eid":"episode-1","pid":"podcast-1"}})),
+        (200, json!({"code":500.0})),
+    ]);
+    assert_eq!(
+        writes::progress(&mut progress, "episode-1", 1, "2026-12-10T02:30:00-08:00").unwrap_err(),
+        "REQUEST_FAILED"
+    );
+}
+
+#[test]
+fn accepts_trimmed_ack_and_integral_float_duration() {
+    let mut queue = Fixture::new(vec![
+        page(json!([]), "one"),
+        (200, json!({"data":{"kind":" ACK ","sha":"two"}})),
+        page(json!(["episode-1"]), "two"),
+    ]);
+    assert_eq!(
+        writes::queue(&mut queue, "add", "episode-1").unwrap()["status"],
+        "added"
+    );
+    let mut progress = Fixture::new(vec![
+        (
+            200,
+            json!({"data":{"eid":"episode-1","pid":"podcast-1","duration":3600.0}}),
+        ),
+        (200, json!({})),
+    ]);
+    assert_eq!(
+        writes::progress(&mut progress, "episode-1", 1, "2026-12-10T02:30:00-08:00").unwrap()["duration_seconds"],
+        3600
+    );
+}
+
+#[test]
+fn episode_query_rejects_the_same_invalid_ids_as_writes() {
+    for eid in ["-episode", "_episode", "episode/other"] {
+        assert!(Operation::EpisodeGet.url(Some(eid)).is_err());
+        let mut f = Fixture::new(vec![]);
+        assert_eq!(
+            writes::queue(&mut f, "add", eid).unwrap_err(),
+            "VALIDATION_ERROR"
+        );
+        assert!(writes::parse_progress(&[eid, "--seconds", "1"]).is_err());
+        assert!(f.calls.is_empty());
+    }
 }

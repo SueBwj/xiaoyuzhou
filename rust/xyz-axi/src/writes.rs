@@ -16,10 +16,58 @@ pub trait Transport {
     ) -> Result<Response, &'static str>;
 }
 
-fn checked(response: Response) -> Result<Value, &'static str> {
-    if response.status == 401 {
+pub struct AccountTransport<F>(pub F);
+
+impl<F> Transport for AccountTransport<F>
+where
+    F: FnMut(
+        Operation,
+        Option<&str>,
+        Option<Vec<u8>>,
+    ) -> Result<crate::network::ApiResponse, &'static str>,
+{
+    fn request(
+        &mut self,
+        operation: Operation,
+        query: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Response, &'static str> {
+        let body = body
+            .map(|value| serde_json::to_vec(&value).map_err(|_| "INVALID_REQUEST"))
+            .transpose()?;
+        let response = (self.0)(operation, query, body)?;
+        if let Some(reason) = crate::network::blocked(&response) {
+            return Err(reason);
+        }
+        let body = match serde_json::from_slice(&response.body) {
+            Ok(value) => value,
+            Err(_) if response.status == 409 => Value::Null,
+            Err(_) => return Err("INVALID_RESPONSE"),
+        };
+        Ok(Response {
+            status: response.status,
+            body,
+        })
+    }
+}
+
+fn classify(response: &Response) -> Result<(), &'static str> {
+    let raw = crate::network::ApiResponse {
+        status: response.status,
+        headers: Default::default(),
+        body: serde_json::to_vec(&response.body).map_err(|_| "INVALID_RESPONSE")?,
+    };
+    if let Some(reason) = crate::network::blocked(&raw) {
+        return Err(reason);
+    }
+    if response.status == 401 || response.body.get("code").and_then(Value::as_f64) == Some(401.0) {
         return Err("AUTH_EXPIRED");
     }
+    Ok(())
+}
+
+fn checked(response: Response) -> Result<Value, &'static str> {
+    classify(&response)?;
     if !response.body.is_object() {
         return Err("INVALID_RESPONSE");
     }
@@ -28,8 +76,8 @@ fn checked(response: Response) -> Result<Value, &'static str> {
         || response
             .body
             .get("code")
-            .and_then(Value::as_i64)
-            .is_some_and(|n| n != 0 && n != 200)
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n != 0.0 && n != 200.0)
     {
         return Err("REQUEST_FAILED");
     }
@@ -37,24 +85,19 @@ fn checked(response: Response) -> Result<Value, &'static str> {
 }
 
 fn valid_eid(eid: &str) -> bool {
-    !eid.is_empty()
-        && eid.len() <= 128
-        && eid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    crate::network::valid_episode_id(eid)
 }
 
 pub fn parse_progress<'a>(args: &[&'a str]) -> Result<(&'a str, u64), &'static str> {
-    if args.len() != 3
-        || args[1] != "--seconds"
-        || !valid_eid(args[0])
-        || args[2].is_empty()
-        || !args[2].bytes().all(|c| c.is_ascii_digit())
-    {
+    let (eid, raw) = match args {
+        [eid, "--seconds", raw] | ["--seconds", raw, eid] => (*eid, *raw),
+        _ => return Err("VALIDATION_ERROR"),
+    };
+    if !valid_eid(eid) || raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_digit()) {
         return Err("VALIDATION_ERROR");
     }
-    let seconds = args[2].parse::<i64>().map_err(|_| "VALIDATION_ERROR")?;
-    Ok((args[0], seconds as u64))
+    let seconds = raw.parse::<i64>().map_err(|_| "VALIDATION_ERROR")?;
+    Ok((eid, seconds as u64))
 }
 
 struct Queue {
@@ -159,6 +202,7 @@ pub fn queue<T: Transport>(
             None,
             Some(json!({"id":id,"base":current.sha,"ops":ops})),
         )?;
+        classify(&response)?;
         if response.status == 409 {
             continue;
         }
@@ -167,7 +211,7 @@ pub fn queue<T: Transport>(
             .get("data")
             .and_then(Value::as_object)
             .ok_or("INVALID_RESPONSE")?;
-        match data.get("kind").and_then(Value::as_str) {
+        match data.get("kind").and_then(Value::as_str).map(str::trim) {
             Some("FIX" | "REJECT") => continue,
             Some("ACK")
                 if data.get("id").and_then(Value::as_str).map(str::trim) == Some(id.as_str())
@@ -231,6 +275,13 @@ pub fn progress<T: Transport>(
     let duration = match data.get("duration") {
         None | Some(Value::Null) => Value::Null,
         Some(v) if v.as_u64().is_some_and(|n| n <= i64::MAX as u64) => v.clone(),
+        Some(v) if v.is_f64() => {
+            let n = v.as_f64().ok_or("INVALID_RESPONSE")?;
+            if n < 0.0 || n >= 9_223_372_036_854_775_808.0 || n.fract() != 0.0 {
+                return Err("INVALID_RESPONSE");
+            }
+            json!(n as i64)
+        }
         _ => return Err("INVALID_RESPONSE"),
     };
     checked(transport.request(

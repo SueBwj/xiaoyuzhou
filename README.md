@@ -20,6 +20,8 @@ The Rust authentication store is separate from the Swift store, so switching imp
 
 ## AXI interface
 
+The Rust CLI offers two optional ways to provide agent context: run `xyz-axi setup hooks install` for session-start integrations in Claude Code, Codex and OpenCode, or install `skills/xiaoyuzhou/SKILL.md` as an on-demand skill. Either path may be used alone. Use `xyz-axi setup hooks status` to inspect integrations and `xyz-axi setup hooks uninstall` to remove managed entries. Add `--scope project` for project-scoped integrations; Codex's shared user feature switch remains enabled after uninstall. Ordinary commands never install hooks.
+
 The package targets macOS 14 or later.
 
 Build and install the executable locally:
