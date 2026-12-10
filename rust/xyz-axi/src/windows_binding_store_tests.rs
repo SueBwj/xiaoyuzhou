@@ -105,7 +105,10 @@ fn private_registry_locks_and_reads_on_the_native_filesystem() {
         .write(true)
         .open(registry.join("binding.lock"))
         .unwrap();
-    assert!(contender.try_lock().is_err());
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     fs::write(registry.join(name), b"{\"version\":1}\n").unwrap();
     scratch.set_acl(&registry.join(name), "(A;;GR;;;WD)");
     assert_eq!(
