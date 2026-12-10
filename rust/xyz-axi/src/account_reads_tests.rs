@@ -286,7 +286,33 @@ fn approved_queue_fetches_progress_and_metadata_concurrently() {
         json!(30.123456789012344)
     );
     let toon = crate::toon::render(&value);
-    assert!(toon.contains("30.123456789012344"), "{toon}");
+    let mut lines = toon.lines();
+    let header = lines
+        .by_ref()
+        .find(|line| line.starts_with("rows[1]{"))
+        .unwrap();
+    let columns: Vec<_> = header
+        .strip_prefix("rows[1]{")
+        .unwrap()
+        .strip_suffix("}:")
+        .unwrap()
+        .split(',')
+        .collect();
+    let cells: Vec<_> = lines.next().unwrap().trim().split(',').collect();
+    assert_eq!(
+        cells[columns
+            .iter()
+            .position(|name| *name == "progress_seconds")
+            .unwrap()],
+        "30.123456789012344"
+    );
+    assert_eq!(
+        cells[columns
+            .iter()
+            .position(|name| *name == "remaining_seconds")
+            .unwrap()],
+        "90"
+    );
 }
 
 #[test]

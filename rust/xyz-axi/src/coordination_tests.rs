@@ -42,6 +42,42 @@ fn failed_refresh_keeps_a_durable_claim() {
     );
 }
 
+#[test]
+fn approved_unstarted_refresh_releases_its_claim() {
+    use crate::coordination::{RefreshDispatchError, refresh_once_guarded};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(dir.join("coordination"), "3 0\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        dir.join("coordination"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let store = SyntheticStore(Mutex::new((3, b"synthetic-old".to_vec())));
+    assert_eq!(
+        refresh_once_guarded(
+            dir,
+            &store,
+            3,
+            || Ok(()),
+            |_| Err(RefreshDispatchError::NotSent)
+        ),
+        Err(RefreshError::Refresh)
+    );
+    assert_eq!(
+        refresh_once(dir, &store, 3, |_| Ok(b"synthetic-new".to_vec()))
+            .unwrap()
+            .0,
+        4
+    );
+}
+
 struct FileStore(std::path::PathBuf);
 impl CredentialStore for FileStore {
     fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
