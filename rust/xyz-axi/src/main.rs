@@ -8,6 +8,7 @@ mod coordination;
 mod coordination_tests;
 mod credentials;
 mod cursor;
+mod episode;
 mod episode_lists;
 #[allow(dead_code)]
 mod history_reads;
@@ -19,6 +20,8 @@ mod network;
 mod network_tests;
 #[allow(dead_code)]
 mod pagination;
+#[cfg(windows)]
+mod private_export_windows;
 #[allow(dead_code)]
 mod progress_reads;
 mod qr_live;
@@ -39,6 +42,7 @@ mod tokens;
 mod toon;
 #[cfg(test)]
 mod toon_tests;
+mod transcript;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -169,6 +173,54 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if remaining.is_empty() {
         return home(format, services);
     }
+    if let Some(command @ ("episode" | "transcript")) = remaining.first().copied() {
+        let mut client: Option<CliClient> = None;
+        let mut send = |op: network::Operation, query: Option<&str>, body: Option<Vec<u8>>| {
+            if client.is_none() {
+                client = Some(services.open_client()?);
+            }
+            client
+                .as_ref()
+                .expect("client initialized")
+                .request(op, query, body)
+        };
+        let result = if command == "episode" {
+            episode::run(&remaining[1..], &mut send)
+        } else {
+            transcript::run(&remaining[1..], &mut send, network::fetch_transcript)
+        };
+        return match result {
+            Ok(value) => (render(&value, format), 0),
+            Err((code, message, status)) => {
+                let help = match (code, remaining.get(1).copied()) {
+                    ("VALIDATION_ERROR", Some("view")) if command == "episode" => {
+                        "Valid flags: --full, --format, --help. Use xyz-axi episode view <eid> [--full]"
+                    }
+                    ("VALIDATION_ERROR", Some("comments")) => {
+                        "Valid flags: --limit, --cursor, --order, --fields, --format, --help. Use xyz-axi episode comments <eid>"
+                    }
+                    ("VALIDATION_ERROR", Some("view")) => {
+                        "Valid flags: --input, --eid, --from, --to, --full, --format, --help"
+                    }
+                    ("VALIDATION_ERROR", Some("search")) => {
+                        "Valid flags: --input, --eid, --from, --to, --context, --limit, --format, --help"
+                    }
+                    ("VALIDATION_ERROR", Some("export")) => {
+                        "Valid flags: --input, --eid, --from, --to, --output, --file-format, --format, --help"
+                    }
+                    ("NOT_LOGGED_IN" | "AUTH_EXPIRED" | "CREDENTIAL_UNAVAILABLE", _) => {
+                        "Run xyz-axi auth login to restore the session"
+                    }
+                    ("LOCAL_IO_ERROR", _) => {
+                        "Check the input or output path and its permissions; choose a new output file"
+                    }
+                    (_, _) if command == "episode" => "Use xyz-axi episode --help",
+                    _ => "Use xyz-axi transcript --help",
+                };
+                error(message, help, format, code, status)
+            }
+        };
+    }
     if remaining == ["auth"] {
         return error(
             "Missing authentication subcommand".into(),
@@ -279,7 +331,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
             "description": "Xiaoyuzhou command line interface",
-            "usage": "xyz-axi <auth|history|stats|queue|inbox|recommendations> [options]",
+            "usage": "xyz-axi <auth|history|stats|queue|inbox|recommendations|episode|transcript> [options]",
             "help": "Use a command's --help for its options"
         }),
         ["auth", "--help"] | ["auth", "-h"] => json!({
@@ -1261,6 +1313,8 @@ mod cli_tests {
         let (root, code) = run(&args(&["--help", "--format", "json"]), false, &mut auth);
         assert_eq!(code, 0);
         assert!(root.contains("recommendations"));
+        assert!(root.contains("episode"));
+        assert!(root.contains("transcript"));
         let (recent, code) = run(
             &args(&["history", "recent", "--help", "--format", "json"]),
             false,
@@ -1506,6 +1560,114 @@ mod cli_tests {
             assert_eq!(home["degraded"], true);
             assert_eq!(home["total_played_seconds"], Value::Null);
         }
+    }
+
+    #[test]
+    fn approved_transcript_local_and_help_skip_account_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("transcript.json");
+        std::fs::write(
+            &input,
+            br#"[{"startMs":0,"text":"And so, my fellow Americans:"}]"#,
+        )
+        .unwrap();
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (output, status) = run(
+            &args(&[
+                "transcript",
+                "view",
+                "--input",
+                input.to_str().unwrap(),
+                "--format",
+                "json",
+            ]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(status, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["segments"][0]["text"], "And so, my fellow Americans:");
+        let (_, status) = run(&args(&["transcript", "export", "--help"]), false, &mut auth);
+        assert_eq!(status, 0);
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_episode_routes_cli_to_authenticated_read() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Store(Arc<Mutex<Option<(u64, Vec<u8>)>>>);
+        impl coordination::CredentialStore for Store {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+                *self.0.lock().unwrap() = Some((generation, bytes.to_vec()));
+                Ok(())
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                Ok(self.0.lock().unwrap().take().is_some())
+            }
+        }
+        struct EpisodeAuth {
+            dir: tempfile::TempDir,
+            store: Store,
+        }
+        impl AuthServices for EpisodeAuth {
+            fn open_client(&mut self) -> Result<CliClient, &'static str> {
+                let send: CliTransport = Box::new(|op, query, _, _| {
+                    if !matches!(op, network::Operation::EpisodeGet) || query != Some("ep-100") {
+                        return Err("UNEXPECTED_REQUEST");
+                    }
+                    Ok(network::ApiResponse { status: 200, headers: Default::default(), body: serde_json::to_vec(&json!({"data":{"eid":"ep-100","title":"测试单集","description":"<p>本期节目</p>"}})).unwrap() })
+                });
+                account::AccountClient::new(
+                    self.dir.path(),
+                    Box::new(self.store.clone()) as CliStore,
+                    send,
+                )
+            }
+            fn login(&mut self, _: bool) -> Result<(), &'static str> {
+                unreachable!()
+            }
+            fn status(&mut self) -> Result<(bool, bool), &'static str> {
+                unreachable!()
+            }
+            fn logout(&mut self) -> Result<bool, &'static str> {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store(Arc::new(Mutex::new(None)));
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let mut auth = EpisodeAuth { dir, store };
+        let (output, code) = run(
+            &args(&["episode", "view", "ep-100", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["title"], "测试单集");
+        assert_eq!(value["description"], "本期节目");
+        assert_eq!(value["description_characters"], 4);
+        assert!(value.get("help").is_none());
     }
 
     #[test]
