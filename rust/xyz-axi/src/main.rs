@@ -37,6 +37,10 @@ mod stats;
 mod terminal;
 mod tokens;
 mod toon;
+#[allow(dead_code)]
+mod writes;
+#[cfg(test)]
+mod writes_tests;
 #[cfg(test)]
 mod toon_tests;
 
