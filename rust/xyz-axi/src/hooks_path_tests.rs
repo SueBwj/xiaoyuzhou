@@ -36,7 +36,7 @@ fn session_path_shadow_cannot_replace_the_installed_executable() {
 #[test]
 fn powershell_and_cmd_launch_spaced_fixture_with_changed_path() {
     let root = tempfile::tempdir().unwrap();
-    let real = root.path().join("installed files");
+    let real = root.path().join("installed ‘files’");
     let shadow = root.path().join("other path");
     std::fs::create_dir_all(&real).unwrap();
     std::fs::create_dir_all(&shadow).unwrap();

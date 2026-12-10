@@ -224,8 +224,9 @@ fn windows_command(executable: &str, interpreter: &str) -> Result<String, &'stat
         return Err("EXECUTABLE_UNAVAILABLE");
     }
     let marker = STANDARD.encode(executable.as_bytes());
-    let quoted = executable.replace('\'', "''");
-    let script = format!("# xyz-axi-managed:{marker}\n& '{quoted}' {AMBIENT_FLAG}");
+    let script = format!(
+        "# xyz-axi-managed:{marker}\n& ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{marker}'))) {AMBIENT_FLAG}"
+    );
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     Ok(format!(
         "{interpreter} -NoProfile -NonInteractive -EncodedCommand {}",
@@ -333,6 +334,36 @@ mod launch_tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"trusted interpreter\n");
+    }
+
+    #[test]
+    fn windows_command_encodes_unicode_path_as_data() {
+        let executable = "C:\\Program Files\\O'Brien ‘Audio’\\xyz-axi.exe";
+        let command = windows_command(
+            executable,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        )
+        .unwrap();
+        let encoded = command.split_once(" -EncodedCommand ").unwrap().1;
+        let bytes = STANDARD.decode(encoded).unwrap();
+        let words: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let script = String::from_utf16(&words).unwrap();
+        let argument = script
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("& ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('")
+            .unwrap()
+            .split_once("')))")
+            .unwrap()
+            .0;
+        assert_eq!(
+            String::from_utf8(STANDARD.decode(argument).unwrap()).unwrap(),
+            executable
+        );
     }
 
     #[test]
