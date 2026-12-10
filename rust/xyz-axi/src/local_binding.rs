@@ -1,9 +1,16 @@
+use std::path::{Path, PathBuf};
+
+#[cfg(not(windows))]
 use serde_json::{Value, json};
+#[cfg(not(windows))]
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
 };
+
+#[cfg(windows)]
+#[path = "windows_binding_store.rs"]
+mod windows_store;
 
 // Implementations must verify ownership, permissions and stable identity before enabling a binding.
 pub trait Trust {
@@ -25,6 +32,7 @@ impl Trust for DisabledTrust {
     }
 }
 
+#[cfg(not(windows))]
 fn checked_paths(
     registry: &Path,
     project: &Path,
@@ -54,6 +62,7 @@ fn checked_paths(
     Ok((registry, project, executable, project_id, executable_id))
 }
 
+#[cfg(not(windows))]
 fn open_read(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -62,14 +71,10 @@ fn open_read(path: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000);
-    }
     options.open(path)
 }
 
+#[cfg(not(windows))]
 fn read_record(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
     let file = match open_read(path) {
         Ok(file) => file,
@@ -88,13 +93,6 @@ fn read_record(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
             return Err("INVALID_BINDING");
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("INVALID_BINDING");
-        }
-    }
     let mut bytes = Vec::new();
     file.take(4097)
         .read_to_end(&mut bytes)
@@ -105,6 +103,7 @@ fn read_record(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
     Ok(Some(bytes))
 }
 
+#[cfg(not(windows))]
 fn record_path(registry: &Path, project: &Path) -> PathBuf {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in project.to_string_lossy().as_bytes() {
@@ -119,9 +118,25 @@ pub fn register(
     executable: &Path,
     trust: &impl Trust,
 ) -> Result<PathBuf, &'static str> {
-    if cfg!(windows) {
-        return Err("PLATFORM_TRUST_UNAVAILABLE");
+    #[cfg(windows)]
+    {
+        let _ = (registry, project, executable, trust);
+        // Storage validation is not a substitute for trusted project and executable identity.
+        Err("PLATFORM_TRUST_UNAVAILABLE")
     }
+    #[cfg(not(windows))]
+    {
+        register_local(registry, project, executable, trust)
+    }
+}
+
+#[cfg(not(windows))]
+fn register_local(
+    registry: &Path,
+    project: &Path,
+    executable: &Path,
+    trust: &impl Trust,
+) -> Result<PathBuf, &'static str> {
     let (registry, project, executable, project_id, executable_id) =
         checked_paths(registry, project, executable, trust)?;
     let project = project.to_str().ok_or("UNTRUSTED_BINDING")?;
@@ -140,11 +155,6 @@ pub fn register(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        lock_options.custom_flags(0x00200000);
-    }
     let lock = lock_options
         .open(registry.join("binding.lock"))
         .map_err(|_| "BINDING_WRITE_FAILED")?;
@@ -157,13 +167,6 @@ pub fn register(
         use std::os::unix::fs::MetadataExt;
         if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 || meta.nlink() != 1
         {
-            return Err("BINDING_WRITE_FAILED");
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
             return Err("BINDING_WRITE_FAILED");
         }
     }
@@ -203,9 +206,18 @@ pub fn register(
 }
 
 pub fn resolve(registry: &Path, record: &Path, cwd: &Path, trust: &impl Trust) -> Option<PathBuf> {
-    resolve_with_platform(registry, record, cwd, trust, !cfg!(windows))
+    #[cfg(windows)]
+    {
+        let _ = (registry, record, cwd, trust);
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_with_platform(registry, record, cwd, trust, true)
+    }
 }
 
+#[cfg(not(windows))]
 fn resolve_with_platform(
     registry: &Path,
     record: &Path,

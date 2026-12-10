@@ -1,4 +1,8 @@
-use super::{DisabledTrust, Trust, register, resolve, resolve_with_platform};
+#[cfg(unix)]
+use super::DisabledTrust;
+#[cfg(not(windows))]
+use super::resolve_with_platform;
+use super::{Trust, register, resolve};
 use std::{
     cell::Cell,
     fs,
@@ -97,13 +101,17 @@ fn unsupported_platform_rejects_before_consulting_trust() {
     let root = tempfile::tempdir().unwrap();
     let trust = ObservableTrust(Cell::new(0));
     let record = root.path().canonicalize().unwrap().join("missing-record");
-    assert_eq!(
-        resolve_with_platform(root.path(), &record, root.path(), &trust, false),
-        None
-    );
-    assert_eq!(trust.0.get(), 0);
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            resolve_with_platform(root.path(), &record, root.path(), &trust, false),
+            None
+        );
+        assert_eq!(trust.0.get(), 0);
+    }
     #[cfg(windows)]
     {
+        assert!(register(root.path(), root.path(), &record, &trust).is_err());
         assert_eq!(resolve(root.path(), &record, root.path(), &trust), None);
         assert_eq!(trust.0.get(), 0);
     }
@@ -111,7 +119,7 @@ fn unsupported_platform_rejects_before_consulting_trust() {
 
 #[cfg(windows)]
 #[test]
-fn windows_binding_is_disabled_without_file_permission_validation() {
+fn windows_binding_stays_disabled_without_trusted_project_and_executable_identity() {
     let temp = tempfile::tempdir().unwrap();
     let registry = temp.path().join("private");
     let project = temp.path().join("checkout");
