@@ -66,3 +66,39 @@ fn explicit_hooks_commands_only_change_scratch_configuration() {
             .exists()
     );
 }
+
+#[test]
+fn user_scope_uses_client_environment_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let run = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xyz-axi"))
+            .args([
+                "setup", "hooks", action, "--scope", "user", "--format", "json",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CLAUDE_CONFIG_DIR", claude.path())
+            .env("CODEX_HOME", codex.path())
+            .current_dir(project.path())
+            .output()
+            .unwrap()
+    };
+    let result = run("install");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(claude.path().join("settings.json").is_file());
+    assert!(codex.path().join("hooks.json").is_file());
+    assert!(codex.path().join("config.toml").is_file());
+    assert!(!home.path().join(".claude/settings.json").exists());
+    let status = run("status");
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["claude_installed"], true);
+    assert_eq!(value["codex_installed"], true);
+    assert!(run("uninstall").status.success());
+}

@@ -4,21 +4,22 @@ use serde_json::json;
 #[test]
 fn managed_hook_install_is_idempotent_and_repairs_path() {
     let existing = json!({"model":"example","hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"other-tool"}]}]}});
-    let (installed, changed) = hooks::edit_json(&existing, Action::Install, "xyz-axi").unwrap();
+    let first = hooks::shell_command("/first/xyz-axi").unwrap();
+    let second = hooks::shell_command("/new path/xyz-axi").unwrap();
+    let (installed, changed) = hooks::edit_json(&existing, Action::Install, &first).unwrap();
     assert!(changed);
     assert_eq!(
         installed["hooks"]["SessionStart"][0]["hooks"][0]["command"],
         "other-tool"
     );
-    let (again, changed) = hooks::edit_json(&installed, Action::Install, "xyz-axi").unwrap();
+    let (again, changed) = hooks::edit_json(&installed, Action::Install, &first).unwrap();
     assert!(!changed);
     assert_eq!(again, installed);
-    let (repaired, changed) =
-        hooks::edit_json(&installed, Action::Install, "'/new path/xyz-axi'").unwrap();
+    let (repaired, changed) = hooks::edit_json(&installed, Action::Install, &second).unwrap();
     assert!(changed);
     assert_eq!(
         repaired["hooks"]["SessionStart"][1]["hooks"][0]["command"],
-        "'/new path/xyz-axi' --xyz-axi-ambient-context --xyz-axi-managed-hook"
+        second
     );
     let (removed, changed) = hooks::edit_json(&repaired, Action::Uninstall, "").unwrap();
     assert!(changed);
@@ -73,7 +74,8 @@ fn synthetic_session_hook_invokes_context_command() {
 
 #[test]
 fn uninstall_keeps_unrelated_group_metadata() {
-    let original = json!({"hooks":{"SessionStart":[{"matcher":"", "custom":"keep", "hooks":[{"type":"command", "command":"xyz-axi --xyz-axi-ambient-context --xyz-axi-managed-hook"}]}]}});
+    let command = hooks::shell_command("/first/xyz-axi").unwrap();
+    let original = json!({"hooks":{"SessionStart":[{"matcher":"", "custom":"keep", "hooks":[{"type":"command", "command":command}]}]}});
     let (updated, changed) = hooks::edit_json(&original, Action::Uninstall, "").unwrap();
     assert!(changed);
     assert_eq!(updated["hooks"]["SessionStart"][0]["custom"], "keep");
@@ -83,7 +85,8 @@ fn uninstall_keeps_unrelated_group_metadata() {
 #[test]
 fn installation_and_removal_leave_user_wrappers_untouched() {
     let wrapper = json!({"hooks":{"SessionStart":[{"matcher":"", "note":"keep", "hooks":[{"type":"command","command":"my-wrapper --xyz-axi-ambient-context --xyz-axi-managed-hook"}]}]}});
-    let (installed, changed) = hooks::edit_json(&wrapper, Action::Install, "xyz-axi").unwrap();
+    let command = hooks::shell_command("/first/xyz-axi").unwrap();
+    let (installed, changed) = hooks::edit_json(&wrapper, Action::Install, &command).unwrap();
     assert!(changed);
     assert_eq!(
         installed["hooks"]["SessionStart"][0],
@@ -92,4 +95,18 @@ fn installation_and_removal_leave_user_wrappers_untouched() {
     let (removed, changed) = hooks::edit_json(&installed, Action::Uninstall, "").unwrap();
     assert!(changed);
     assert_eq!(removed, wrapper);
+}
+
+#[test]
+fn reinstall_preserves_later_user_hooks_and_owned_entry_metadata() {
+    let command = hooks::shell_command("/first/xyz-axi").unwrap();
+    let (mut config, _) = hooks::edit_json(&json!({}), Action::Install, &command).unwrap();
+    config["hooks"]["SessionStart"][0]["hooks"][0]["custom"] = json!("keep");
+    config["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"matcher":"", "hooks":[{"type":"command", "command":"user-tool"}]}));
+    let (again, changed) = hooks::edit_json(&config, Action::Install, &command).unwrap();
+    assert!(!changed);
+    assert_eq!(again, config);
 }

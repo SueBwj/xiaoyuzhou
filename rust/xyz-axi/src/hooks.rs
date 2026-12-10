@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -17,26 +18,43 @@ fn managed_hook(hook: &Value) -> bool {
     let Some(command) = hook.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let Some(executable) = command.strip_suffix(&format!(" {AMBIENT_FLAG}")) else {
+    let (marker, windows) = if let Some(encoded) =
+        command.strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+    {
+        let Ok(bytes) = STANDARD.decode(encoded) else {
+            return false;
+        };
+        if bytes.len() % 2 != 0 {
+            return false;
+        }
+        let words: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let Ok(script) = String::from_utf16(&words) else {
+            return false;
+        };
+        let Some(line) = script
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("# xyz-axi-managed:"))
+        else {
+            return false;
+        };
+        (line.to_owned(), true)
+    } else {
+        let Some((_, marker)) = command.rsplit_once(" # xyz-axi-managed:") else {
+            return false;
+        };
+        (marker.to_owned(), false)
+    };
+    let Ok(bytes) = STANDARD.decode(marker) else {
         return false;
     };
-    if executable == "xyz-axi" || executable == "xyz-axi.exe" {
-        return true;
-    }
-    let quoted = (executable.starts_with('\'') && executable.ends_with('\''))
-        || (executable.starts_with('"') && executable.ends_with('"'));
-    if !quoted {
+    let Ok(executable) = String::from_utf8(bytes) else {
         return false;
-    }
-    let path = &executable[1..executable.len() - 1];
-    if (executable.starts_with('\'') && path.replace("'\\''", "").contains('\''))
-        || (executable.starts_with('"') && path.contains('"'))
-    {
-        return false;
-    }
-    path.rsplit(['/', '\\'])
-        .next()
-        .is_some_and(|name| name == "xyz-axi" || name.eq_ignore_ascii_case("xyz-axi.exe"))
+    };
+    shell_command_for(&executable, windows).is_ok_and(|expected| expected == command)
 }
 
 pub fn edit_json(
@@ -62,7 +80,7 @@ pub fn edit_json(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or("INVALID_CONFIG")?;
-    let desired = format!("{command} {AMBIENT_FLAG}");
+    let desired = command.to_owned();
     let mut found = false;
     let mut remove_groups = Vec::new();
     for group in groups.iter_mut() {
@@ -78,7 +96,18 @@ pub fn edit_json(
             continue;
         }
         let previous_len = entries.len();
-        entries.retain(|entry| !managed_hook(entry));
+        entries.retain_mut(|entry| {
+            if !managed_hook(entry) {
+                return true;
+            }
+            if matches!(action, Action::Install) && !found {
+                found = true;
+                entry["command"] = Value::String(desired.clone());
+                true
+            } else {
+                false
+            }
+        });
         remove_groups.push(previous_len != entries.len() && entries.is_empty() && removable_group);
     }
     if matches!(action, Action::Status) {
@@ -90,7 +119,7 @@ pub fn edit_json(
         index += 1;
         keep
     });
-    if matches!(action, Action::Install) {
+    if matches!(action, Action::Install) && !found {
         groups.push(
             json!({"matcher":"","hooks":[{"type":"command","command":desired,"timeout":10}]}),
         );
@@ -120,40 +149,16 @@ pub fn edit_codex_config(input: &str) -> Result<(String, bool), &'static str> {
     Ok((doc.to_string(), true))
 }
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-pub fn executable_path(exe: &Path, path: &std::ffi::OsStr) -> Result<String, &'static str> {
+pub fn executable_path(exe: &Path, _path: &std::ffi::OsStr) -> Result<String, &'static str> {
+    #[cfg(not(windows))]
     let current = exe.canonicalize().map_err(|_| "EXECUTABLE_UNAVAILABLE")?;
-    let name = if cfg!(windows) {
-        "xyz-axi.exe"
-    } else {
-        "xyz-axi"
-    };
-    for directory in std::env::split_paths(path) {
-        let candidate = directory.join(name);
-        if is_executable(&candidate) {
-            if candidate.canonicalize().ok().as_ref() == Some(&current) {
-                return Ok(name.to_owned());
-            }
-            break;
+    #[cfg(windows)]
+    let current = {
+        if !exe.is_absolute() || !exe.is_file() {
+            return Err("EXECUTABLE_UNAVAILABLE");
         }
-    }
+        exe.to_path_buf()
+    };
     let text = current.to_str().ok_or("EXECUTABLE_UNAVAILABLE")?;
     if text.contains(['\n', '\r', '\0']) {
         return Err("EXECUTABLE_UNAVAILABLE");
@@ -161,18 +166,29 @@ pub fn executable_path(exe: &Path, path: &std::ffi::OsStr) -> Result<String, &'s
     Ok(text.to_owned())
 }
 
-pub fn shell_command(executable: &str) -> Result<String, &'static str> {
-    if executable == "xyz-axi" || executable == "xyz-axi.exe" {
-        return Ok(executable.to_owned());
+fn shell_command_for(executable: &str, windows: bool) -> Result<String, &'static str> {
+    if executable.is_empty() || executable.contains(['\n', '\r', '\0']) {
+        return Err("EXECUTABLE_UNAVAILABLE");
     }
-    if cfg!(windows) {
-        if executable.contains(['"', '%', '!', '&', '|', '^', '<', '>']) {
-            return Err("EXECUTABLE_UNAVAILABLE");
-        }
-        Ok(format!("\"{executable}\""))
+    let marker = STANDARD.encode(executable.as_bytes());
+    if windows {
+        let quoted = executable.replace('\'', "''");
+        let script = format!("# xyz-axi-managed:{marker}\n& '{quoted}' {AMBIENT_FLAG}");
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        Ok(format!(
+            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+            STANDARD.encode(bytes)
+        ))
     } else {
-        Ok(format!("'{}'", executable.replace('\'', "'\\''")))
+        let quoted = format!("'{}'", executable.replace('\'', "'\\''"));
+        Ok(format!(
+            "if [ \"$(command -v xyz-axi)\" -ef {quoted} ]; then xyz-axi {AMBIENT_FLAG}; else {quoted} {AMBIENT_FLAG}; fi # xyz-axi-managed:{marker}"
+        ))
     }
+}
+
+pub fn shell_command(executable: &str) -> Result<String, &'static str> {
+    shell_command_for(executable, cfg!(windows))
 }
 
 pub fn plugin(executable: &str) -> Result<String, &'static str> {
@@ -212,4 +228,22 @@ pub fn config_paths(
         codex.join("config.toml"),
         plugin.join("axi-xyz-axi.js"),
     ]
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn windows_encoded_command_is_owned_only_when_its_entire_script_matches() {
+        let command = shell_command_for(r"C:\Program Files\xyz-axi\xyz-axi.exe", true).unwrap();
+        let hook = json!({"type":"command","command":command});
+        assert!(managed_hook(&hook));
+        let mut changed = hook.clone();
+        changed["command"] = json!(format!("{} extra", command));
+        assert!(!managed_hook(&changed));
+        assert!(!managed_hook(
+            &json!({"type":"command","command":"wrapper --xyz-axi-ambient-context --xyz-axi-managed-hook"})
+        ));
+    }
 }
