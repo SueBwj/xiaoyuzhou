@@ -127,6 +127,7 @@ struct ClientState {
     generation: u64,
     session: Vec<u8>,
     refreshed: bool,
+    refreshing: bool,
     failure: Option<&'static str>,
 }
 
@@ -136,6 +137,7 @@ pub struct AccountClient<S, T> {
     store: S,
     transport: T,
     state: std::sync::Mutex<ClientState>,
+    refreshed_signal: std::sync::Condvar,
 }
 
 impl<S, T> AccountClient<S, T>
@@ -156,8 +158,10 @@ where
                 generation,
                 session,
                 refreshed: false,
+                refreshing: false,
                 failure: None,
             }),
+            refreshed_signal: std::sync::Condvar::new(),
         })
     }
 
@@ -165,6 +169,9 @@ where
         let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
         if state.failure.is_none() {
             state.failure = reason;
+            if reason.is_some() {
+                self.refreshed_signal.notify_all();
+            }
         }
         match state.failure {
             Some(error) => Err(error),
@@ -222,23 +229,26 @@ where
         let mut response = result?;
         self.terminal(crate::network::blocked(&response))?;
         if expired(&response) {
-            if matches!(
-                operation,
-                Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
-            ) {
-                self.terminal(Some("AUTH_EXPIRED"))?;
-                unreachable!();
-            }
             let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+            while state.refreshing && state.failure.is_none() {
+                state = self
+                    .refreshed_signal
+                    .wait(state)
+                    .map_err(|_| "CREDENTIAL_UNREADABLE")?;
+            }
             if let Some(error) = state.failure {
                 return Err(error);
             }
             if state.generation == generation {
                 if state.refreshed {
                     state.failure = Some("AUTH_EXPIRED");
+                    self.refreshed_signal.notify_all();
                     return Err("AUTH_EXPIRED");
                 }
                 state.refreshed = true;
+                state.refreshing = true;
+                let previous = state.session.clone();
+                drop(state);
                 let mut failure = "REFRESH_FAILED";
                 let result = coordination::refresh_once(
                     &self.directory,
@@ -254,33 +264,53 @@ where
                         })
                     },
                 );
-                match result {
-                    Ok((next, replacement)) => {
-                        let old_id = field(&parse_session(&state.session)?, "deviceId")?.to_owned();
-                        let new_id = field(&parse_session(&replacement)?, "deviceId")?.to_owned();
-                        if old_id != new_id {
-                            state.failure = Some("SESSION_CHANGED");
-                            return Err("SESSION_CHANGED");
+                let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+                state.refreshing = false;
+                if state.failure.is_none() {
+                    match result {
+                        Ok((next, replacement)) => {
+                            let same = parse_session(&previous)
+                                .and_then(|s| field(&s, "deviceId").map(str::to_owned))
+                                .and_then(|old| {
+                                    parse_session(&replacement)
+                                        .and_then(|s| field(&s, "deviceId").map(|new| old == new))
+                                });
+                            match same {
+                                Ok(true) => {
+                                    state.generation = next;
+                                    state.session = replacement;
+                                }
+                                Ok(false) => state.failure = Some("SESSION_CHANGED"),
+                                Err(_) => state.failure = Some("CREDENTIAL_UNREADABLE"),
+                            }
                         }
-                        state.generation = next;
-                        state.session = replacement;
-                    }
-                    Err(error) => {
-                        let reason = match error {
-                            coordination::RefreshError::Storage => "CREDENTIAL_SAVE_FAILED",
-                            coordination::RefreshError::Refresh => failure,
-                            _ => "REFRESH_FAILED",
-                        };
-                        state.failure = Some(reason);
-                        return Err(reason);
+                        Err(error) => {
+                            state.failure = Some(match error {
+                                coordination::RefreshError::Storage => "CREDENTIAL_SAVE_FAILED",
+                                coordination::RefreshError::Refresh => failure,
+                                _ => "REFRESH_FAILED",
+                            })
+                        }
                     }
                 }
+                self.refreshed_signal.notify_all();
+                if let Some(error) = state.failure {
+                    return Err(error);
+                }
+                let replacement = state.session.clone();
+                drop(state);
+                self.terminal(None)?;
+                let result = send(&replacement);
+                self.terminal(None)?;
+                response = result?;
+            } else {
+                let replacement = state.session.clone();
+                drop(state);
+                self.terminal(None)?;
+                let result = send(&replacement);
+                self.terminal(None)?;
+                response = result?;
             }
-            let replacement = state.session.clone();
-            drop(state);
-            let result = send(&replacement);
-            self.terminal(None)?;
-            response = result?;
             self.terminal(crate::network::blocked(&response))?;
             if expired(&response) {
                 self.terminal(Some("AUTH_EXPIRED"))?;
@@ -441,6 +471,122 @@ mod tests {
     }
 
     #[test]
+    fn first_terminal_error_survives_later_concurrent_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let client = AccountClient::new(dir.path(), store, |operation, _, _, _| match operation {
+            Operation::HistoryList => {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Ok(ApiResponse {
+                    status: 401,
+                    headers: HeaderMap::new(),
+                    body: br#"{"code":401}"#.to_vec(),
+                })
+            }
+            Operation::ProfileGet => Ok(ApiResponse {
+                status: 403,
+                headers: HeaderMap::new(),
+                body: br#"{"message":"slider verification required"}"#.to_vec(),
+            }),
+            _ => panic!("unexpected request"),
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| client.request(Operation::HistoryList, None, None));
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(
+                client.request(Operation::ProfileGet, None, None),
+                Err("CHALLENGE_REQUIRED")
+            ));
+            release_tx.send(()).unwrap();
+            assert!(matches!(running.join().unwrap(), Err("CHALLENGE_REQUIRED")));
+            assert!(matches!(
+                client.request(Operation::ProfileGet, None, None),
+                Err("CHALLENGE_REQUIRED")
+            ));
+        });
+    }
+
+    #[test]
+    fn challenge_during_refresh_stops_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"synthetic-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let calls = Mutex::new(Vec::new());
+        let client = AccountClient::new(dir.path(), store, |operation, _, _, _| {
+            calls.lock().unwrap().push(format!("{operation:?}"));
+            let (status, body) = match operation {
+                Operation::EpisodeGet => (401, json!({"code":401})),
+                Operation::RefreshToken => {
+                    started_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    (200, json!({"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"}))
+                }
+                Operation::ProfileGet => (403, json!({"message":"slider verification required"})),
+                _ => panic!("unexpected operation"),
+            };
+            Ok(ApiResponse { status, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+        }).unwrap();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| client.request(Operation::EpisodeGet, Some("episode-1"), None));
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(
+                client.request(Operation::ProfileGet, None, None),
+                Err("CHALLENGE_REQUIRED")
+            ));
+            release_tx.send(()).unwrap();
+            assert!(matches!(first.join().unwrap(), Err("CHALLENGE_REQUIRED")));
+        });
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["EpisodeGet", "RefreshToken", "ProfileGet"]
+        );
+    }
+
+    #[test]
     fn replaced_login_is_not_used_for_original_request() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -492,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn write_401_is_not_refreshed_or_replayed() {
+    fn write_explicit_401_refreshes_and_retries_once() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
@@ -500,7 +646,7 @@ mod tests {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let store = Store::default();
-        let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+        let session = json!({"accessToken":"synthetic-old-access","refreshToken":"synthetic-old-refresh","deviceId":"synthetic-device"});
         coordination::commit(
             dir.path(),
             &store,
@@ -509,25 +655,28 @@ mod tests {
             &serde_json::to_vec(&session).unwrap(),
         )
         .unwrap();
-        let calls = Mutex::new(0);
-        let transport = |_: Operation, _: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
-            *calls.lock().unwrap() += 1;
-            Ok(ApiResponse {
-                status: 401,
-                headers: HeaderMap::new(),
-                body: br#"{"code":401}"#.to_vec(),
-            })
-        };
-        let client = AccountClient::new(dir.path(), store, transport).unwrap();
-        assert!(matches!(
-            client.request(Operation::PlaylistPatch, None, Some(b"{}".to_vec())),
-            Err("AUTH_EXPIRED")
-        ));
-        assert!(matches!(
-            client.request(Operation::PlaylistPull, None, None),
-            Err("AUTH_EXPIRED")
-        ));
-        assert_eq!(*calls.lock().unwrap(), 1);
+        let calls = Mutex::new(Vec::new());
+        let client = AccountClient::new(dir.path(), store, |operation, _, headers: HeaderMap, _: Option<Vec<u8>>| {
+            calls.lock().unwrap().push(format!("{operation:?}"));
+            let (status, body) = match operation {
+                Operation::PlaylistPatch if headers["x-jike-access-token"] == "synthetic-old-access" => (401, json!({"code":401})),
+                Operation::RefreshToken => (200, json!({"x-jike-access-token":"synthetic-new-access","x-jike-refresh-token":"synthetic-new-refresh"})),
+                Operation::PlaylistPatch => (200, json!({"data":{"kind":"ACK"}})),
+                _ => panic!("unexpected request"),
+            };
+            Ok(ApiResponse { status, headers: HeaderMap::new(), body: serde_json::to_vec(&body).unwrap() })
+        }).unwrap();
+        assert_eq!(
+            client
+                .request(Operation::PlaylistPatch, None, Some(b"{}".to_vec()))
+                .unwrap()
+                .status,
+            200
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["PlaylistPatch", "RefreshToken", "PlaylistPatch"]
+        );
     }
 
     #[test]
