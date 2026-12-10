@@ -9,6 +9,8 @@ fn explicit_hooks_commands_only_change_scratch_configuration() {
             .args(args)
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .current_dir(project.path())
             .output()
             .unwrap()

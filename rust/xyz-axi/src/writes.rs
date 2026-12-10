@@ -41,7 +41,7 @@ where
         }
         let body = match serde_json::from_slice(&response.body) {
             Ok(value) => value,
-            Err(_) if response.status == 409 => Value::Null,
+            Err(_) if response.status == 409 && response.body.is_empty() => Value::Null,
             Err(_) => return Err("INVALID_RESPONSE"),
         };
         Ok(Response {
@@ -204,7 +204,18 @@ pub fn queue<T: Transport>(
         )?;
         classify(&response)?;
         if response.status == 409 {
-            continue;
+            let kind = response
+                .body
+                .pointer("/data/kind")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if response.body.is_null()
+                || response.body.as_object().is_some_and(|v| v.is_empty())
+                || matches!(kind, Some("FIX" | "REJECT"))
+            {
+                continue;
+            }
+            return Err("MUTATION_UNCONFIRMED");
         }
         let root = checked(response)?;
         let data = root

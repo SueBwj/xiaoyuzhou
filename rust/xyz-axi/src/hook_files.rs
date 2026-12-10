@@ -5,6 +5,68 @@ use std::{fs, io::Write, path::Path};
 const MARKER: &str = "// xyz-axi managed ambient plugin\n";
 const MAX_CONFIG: u64 = 1024 * 1024;
 
+#[derive(Debug)]
+pub struct HookFailure {
+    pub code: &'static str,
+    pub affected: Vec<&'static str>,
+}
+impl From<&'static str> for HookFailure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            affected: Vec::new(),
+        }
+    }
+}
+
+struct Edit {
+    path: std::path::PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+    host: &'static str,
+}
+
+fn apply_edits<F>(edits: &[Edit], mut write: F) -> Result<(), HookFailure>
+where
+    F: FnMut(&Path, Option<&str>) -> Result<(), &'static str>,
+{
+    let mut applied: Vec<&Edit> = Vec::new();
+    for edit in edits {
+        let result = match read(&edit.path) {
+            Ok(current) if current == edit.before => write(&edit.path, edit.after.as_deref()),
+            Ok(_) => Err("CONFIG_CHANGED"),
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = result {
+            let mut affected = Vec::new();
+            for previous in applied.into_iter().rev() {
+                if read(&previous.path).ok().as_ref() != Some(&previous.after)
+                    || write(&previous.path, previous.before.as_deref()).is_err()
+                {
+                    affected.push(previous.host);
+                }
+            }
+            return Err(HookFailure {
+                code: if affected.is_empty() {
+                    reason
+                } else {
+                    "ROLLBACK_FAILED"
+                },
+                affected,
+            });
+        }
+        applied.push(edit);
+    }
+    Ok(())
+}
+
+fn write_value(path: &Path, value: Option<&str>) -> Result<(), &'static str> {
+    match value {
+        Some(text) => replace(path, text),
+        None => fs::remove_file(path).map_err(|_| "CONFIG_WRITE_FAILED"),
+    }
+}
+
 fn read(path: &Path) -> Result<Option<String>, &'static str> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -52,12 +114,12 @@ pub fn execute(
     action: Action,
     paths: &[std::path::PathBuf; 4],
     executable: &str,
-) -> Result<Value, &'static str> {
+) -> Result<Value, HookFailure> {
     let command = hooks::shell_command(executable)?;
-    let mut edits: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::new();
     let mut states = Vec::new();
     let mut drift = Vec::new();
-    for path in &paths[..2] {
+    for (index, path) in paths[..2].iter().enumerate() {
         let original = read(path)?;
         let value: Value = match &original {
             Some(text) => serde_json::from_str(text).map_err(|_| "INVALID_CONFIG")?,
@@ -74,14 +136,28 @@ pub fn execute(
                     "{}\n",
                     serde_json::to_string_pretty(&updated).map_err(|_| "INVALID_CONFIG")?
                 );
-                edits.push((path.clone(), Some(content)));
+                edits.push(Edit {
+                    path: path.clone(),
+                    before: original,
+                    after: Some(content),
+                    host: if index == 0 {
+                        "Claude Code"
+                    } else {
+                        "Codex hooks"
+                    },
+                });
             }
         }
     }
     let config = read(&paths[2])?;
     let (toml, needs_feature) = hooks::edit_codex_config(config.as_deref().unwrap_or(""))?;
     if matches!(action, Action::Install) && needs_feature {
-        edits.push((paths[2].clone(), Some(toml)));
+        edits.push(Edit {
+            path: paths[2].clone(),
+            before: config,
+            after: Some(toml),
+            host: "Codex feature",
+        });
     }
     let existing = read(&paths[3])?;
     let desired = hooks::plugin(executable)?;
@@ -89,24 +165,27 @@ pub fn execute(
         .as_ref()
         .is_some_and(|value| !value.starts_with(MARKER))
     {
-        return Err("UNMANAGED_PLUGIN");
+        return Err("UNMANAGED_PLUGIN".into());
     }
     states.push(existing.is_some());
     drift.push(existing.as_ref().is_some_and(|value| value != &desired));
     match action {
-        Action::Install if existing.as_deref() != Some(&desired) => {
-            edits.push((paths[3].clone(), Some(desired)))
-        }
-        Action::Uninstall if existing.is_some() => edits.push((paths[3].clone(), None)),
+        Action::Install if existing.as_deref() != Some(&desired) => edits.push(Edit {
+            path: paths[3].clone(),
+            before: existing,
+            after: Some(desired),
+            host: "OpenCode",
+        }),
+        Action::Uninstall if existing.is_some() => edits.push(Edit {
+            path: paths[3].clone(),
+            before: existing,
+            after: None,
+            host: "OpenCode",
+        }),
         _ => {}
     }
     let changed = !edits.is_empty();
-    for (path, content) in edits {
-        match content {
-            Some(text) => replace(&path, &text)?,
-            None => fs::remove_file(&path).map_err(|_| "CONFIG_WRITE_FAILED")?,
-        }
-    }
+    apply_edits(&edits, write_value)?;
     let actual = match action {
         Action::Install => [true, true, true],
         Action::Uninstall => [false, false, false],
@@ -116,4 +195,58 @@ pub fn execute(
     Ok(
         json!({"claude_installed":actual[0],"codex_installed":actual[1],"codex_feature_enabled":matches!(action, Action::Install) || !needs_feature,"opencode_installed":actual[2],"path_drift":drifted,"changed":changed}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_write_failure_restores_earlier_files_and_reports_failed_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("claude.json");
+        let second = dir.path().join("codex.json");
+        fs::write(&first, "original").unwrap();
+        fs::write(&second, "original").unwrap();
+        let edits = vec![
+            Edit {
+                path: first.clone(),
+                before: Some("original".into()),
+                after: Some("changed".into()),
+                host: "Claude Code",
+            },
+            Edit {
+                path: second.clone(),
+                before: Some("original".into()),
+                after: Some("changed".into()),
+                host: "Codex hooks",
+            },
+        ];
+        let mut calls = 0;
+        let failure = apply_edits(&edits, |path, value| {
+            calls += 1;
+            if calls == 2 {
+                Err("CONFIG_WRITE_FAILED")
+            } else {
+                write_value(path, value)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, "CONFIG_WRITE_FAILED");
+        assert!(failure.affected.is_empty());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "original");
+        let mut calls = 0;
+        let failure = apply_edits(&edits, |path, value| {
+            calls += 1;
+            if calls >= 2 {
+                Err("CONFIG_WRITE_FAILED")
+            } else {
+                write_value(path, value)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, "ROLLBACK_FAILED");
+        assert_eq!(failure.affected, vec!["Claude Code"]);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "changed");
+    }
 }

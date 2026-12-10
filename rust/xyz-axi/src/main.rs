@@ -191,7 +191,9 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if remaining.is_empty() {
         return home(format, services);
     }
-    if remaining == ["--xyz-axi-ambient-context"] {
+    if remaining == ["--xyz-axi-ambient-context"]
+        || remaining == ["--xyz-axi-ambient-context", "--xyz-axi-managed-hook"]
+    {
         let args = if matches!(format, Format::Json) {
             vec!["--format".to_owned(), "json".to_owned()]
         } else {
@@ -249,17 +251,28 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             let exe = std::env::current_exe().map_err(|_| "EXECUTABLE_UNAVAILABLE")?;
             let path = std::env::var_os("PATH").unwrap_or_default();
             let executable = hooks::executable_path(&exe, &path)?;
-            let paths =
-                hooks::config_paths(std::path::Path::new(&home), &project, scope == "project");
+            let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            let codex = std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            let paths = hooks::config_paths(
+                std::path::Path::new(&home),
+                &project,
+                scope == "project",
+                claude.as_deref(),
+                codex.as_deref(),
+            );
             hook_files::execute(action, &paths, &executable)
         })();
         return match result {
             Ok(value) => (render(&value, format), 0),
-            Err(code) => error(
-                "Session integration could not be updated".into(),
-                "Check client configuration and run xyz-axi setup hooks status",
-                format,
-                code,
+            Err(failure) => (
+                render(
+                    &json!({"code":failure.code, "error":"Session integration could not be updated", "affected":failure.affected, "help":"Inspect affected client configurations, then run xyz-axi setup hooks status and install or uninstall to repair them"}),
+                    format,
+                ),
                 1,
             ),
         };

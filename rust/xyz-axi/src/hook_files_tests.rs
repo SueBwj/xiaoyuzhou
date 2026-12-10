@@ -9,7 +9,7 @@ use std::fs;
 fn scratch_configs_install_repair_and_uninstall_idempotently() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let paths = hooks::config_paths(home.path(), project.path(), true);
+    let paths = hooks::config_paths(home.path(), project.path(), true, None, None);
     fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
     fs::write(&paths[0], "{\"model\":\"test-model\"}\n").unwrap();
     let result = hook_files::execute(Action::Install, &paths, "/first/xyz-axi").unwrap();
@@ -62,13 +62,34 @@ fn scratch_configs_install_repair_and_uninstall_idempotently() {
 #[test]
 fn invalid_scratch_config_is_not_overwritten_or_partially_installed() {
     let home = tempfile::tempdir().unwrap();
-    let paths = hooks::config_paths(home.path(), home.path(), false);
+    let paths = hooks::config_paths(home.path(), home.path(), false, None, None);
     fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
     fs::write(&paths[0], "not-json").unwrap();
     assert_eq!(
-        hook_files::execute(Action::Install, &paths, "xyz-axi").unwrap_err(),
+        hook_files::execute(Action::Install, &paths, "xyz-axi")
+            .unwrap_err()
+            .code,
         "INVALID_CONFIG"
     );
     assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "not-json");
     assert!(!paths[1].exists());
+}
+
+#[test]
+fn user_scope_respects_custom_client_config_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let claude = tempfile::tempdir().unwrap();
+    let codex = tempfile::tempdir().unwrap();
+    let paths = hooks::config_paths(
+        home.path(),
+        home.path(),
+        false,
+        Some(claude.path()),
+        Some(codex.path()),
+    );
+    hook_files::execute(Action::Install, &paths, "xyz-axi").unwrap();
+    assert!(claude.path().join("settings.json").is_file());
+    assert!(codex.path().join("hooks.json").is_file());
+    assert!(codex.path().join("config.toml").is_file());
+    assert!(!home.path().join(".codex/hooks.json").exists());
 }

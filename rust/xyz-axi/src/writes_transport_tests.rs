@@ -83,3 +83,51 @@ fn ambiguous_progress_failure_is_not_retried_by_domain_logic() {
     assert_eq!(calls.len(), 2);
     assert!(matches!(calls[1], Operation::PlaybackProgressUpdate));
 }
+
+#[test]
+fn conflict_with_ack_stops_without_retry_but_empty_conflict_can_retry() {
+    let mut count = 0;
+    let mut contradictory =
+        AccountTransport(|operation, _: Option<&str>, body: Option<Vec<u8>>| {
+            count += 1;
+            if matches!(operation, Operation::PlaylistPull) {
+                Ok(response(200, json!({"data":{"list":[],"sha":"one"}})))
+            } else {
+                let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                Ok(response(
+                    409,
+                    json!({"data":{"kind":"ACK","id":body["id"],"sha":"two"}}),
+                ))
+            }
+        });
+    assert_eq!(
+        writes::queue(&mut contradictory, "add", "episode-1").unwrap_err(),
+        "MUTATION_UNCONFIRMED"
+    );
+    assert_eq!(count, 2);
+
+    let mut count = 0;
+    let mut empty_conflict = AccountTransport(|operation, _: Option<&str>, _: Option<Vec<u8>>| {
+        count += 1;
+        match (count, operation) {
+            (1, Operation::PlaylistPull) => {
+                Ok(response(200, json!({"data":{"list":[],"sha":"one"}})))
+            }
+            (2, Operation::PlaylistPatch) => Ok(ApiResponse {
+                status: 409,
+                headers: Default::default(),
+                body: vec![],
+            }),
+            (3, Operation::PlaylistPull) => Ok(response(
+                200,
+                json!({"data":{"list":["episode-1"],"sha":"two"}}),
+            )),
+            _ => panic!("unexpected request"),
+        }
+    });
+    assert_eq!(
+        writes::queue(&mut empty_conflict, "add", "episode-1").unwrap()["status"],
+        "noop"
+    );
+    assert_eq!(count, 3);
+}

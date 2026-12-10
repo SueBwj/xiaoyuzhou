@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const AMBIENT_FLAG: &str = "--xyz-axi-ambient-context";
+const AMBIENT_FLAG: &str = "--xyz-axi-ambient-context --xyz-axi-managed-hook";
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -11,9 +11,32 @@ pub enum Action {
 }
 
 fn managed_hook(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|command| command.ends_with(AMBIENT_FLAG))
+    if hook.get("type").and_then(Value::as_str) != Some("command") {
+        return false;
+    }
+    let Some(command) = hook.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(executable) = command.strip_suffix(&format!(" {AMBIENT_FLAG}")) else {
+        return false;
+    };
+    if executable == "xyz-axi" || executable == "xyz-axi.exe" {
+        return true;
+    }
+    let quoted = (executable.starts_with('\'') && executable.ends_with('\''))
+        || (executable.starts_with('"') && executable.ends_with('"'));
+    if !quoted {
+        return false;
+    }
+    let path = &executable[1..executable.len() - 1];
+    if (executable.starts_with('\'') && path.replace("'\\''", "").contains('\''))
+        || (executable.starts_with('"') && path.contains('"'))
+    {
+        return false;
+    }
+    path.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name == "xyz-axi" || name.eq_ignore_ascii_case("xyz-axi.exe"))
 }
 
 pub fn edit_json(
@@ -157,17 +180,36 @@ pub fn plugin(executable: &str) -> Result<String, &'static str> {
     Ok(include_str!("hook_plugin.js").replace("__XYZ_AXI_EXECUTABLE__", &encoded))
 }
 
-pub fn config_paths(home: &Path, project: &Path, project_scope: bool) -> [PathBuf; 4] {
-    let root = if project_scope { project } else { home };
+pub fn config_paths(
+    home: &Path,
+    project: &Path,
+    project_scope: bool,
+    claude_home: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> [PathBuf; 4] {
+    let claude = claude_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".claude"));
+    let codex = codex_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".codex"));
     let plugin = if project_scope {
         project.join(".opencode/plugins")
     } else {
         home.join(".config/opencode/plugins")
     };
     [
-        root.join(".claude/settings.json"),
-        root.join(".codex/hooks.json"),
-        home.join(".codex/config.toml"),
+        if project_scope {
+            project.join(".claude/settings.json")
+        } else {
+            claude.join("settings.json")
+        },
+        if project_scope {
+            project.join(".codex/hooks.json")
+        } else {
+            codex.join("hooks.json")
+        },
+        codex.join("config.toml"),
         plugin.join("axi-xyz-axi.js"),
     ]
 }
