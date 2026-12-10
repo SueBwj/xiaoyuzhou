@@ -14,6 +14,34 @@ fn response(value: serde_json::Value) -> ApiResponse {
 }
 
 #[test]
+fn approved_qr_service_codes_do_not_round_into_terminal_errors() {
+    for code in ["403.00000000000000001", "1003.00000000000000001"] {
+        let response = ApiResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: format!(r#"{{"code":{code},"data":{{"id":"qr-session-1","status":"WAITING"}}}}"#)
+                .into_bytes(),
+        };
+        assert!(qr_protocol::ticket(&response).is_ok(), "{code}");
+        assert!(
+            matches!(
+                qr_protocol::poll(&response, "qr-session-1"),
+                Ok(Poll::Waiting)
+            ),
+            "{code}"
+        );
+    }
+    for (code, reason) in [(403, "FORBIDDEN"), (1003, "CHALLENGE_REQUIRED")] {
+        let response =
+            response(json!({"code":code,"data":{"id":"qr-session-1","status":"WAITING"}}));
+        assert!(matches!(qr_protocol::ticket(&response), Err(actual) if actual == reason));
+        assert!(
+            matches!(qr_protocol::poll(&response, "qr-session-1"), Err(actual) if actual == reason)
+        );
+    }
+}
+
+#[test]
 fn ticket_is_bounded_and_rejects_bad_expiry() {
     let value = json!({"data":{"id":"qr-session-1","url":"https://h5.xiaoyuzhoufm.com/oauth?qrcode_id=qr-session-1","expiresInSeconds":300,"pollIntervalSeconds":20}});
     let ticket = qr_protocol::ticket(&response(value)).unwrap();

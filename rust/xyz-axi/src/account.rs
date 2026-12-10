@@ -988,6 +988,7 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let attempts = AtomicUsize::new(0);
+        let (second_started_tx, second_started_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
@@ -1011,6 +1012,7 @@ mod tests {
             });
             started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let second = scope.spawn(|| {
+                second_started_tx.send(()).unwrap();
                 client.retry_send(
                     &session,
                     |_| {
@@ -1024,11 +1026,16 @@ mod tests {
                     true,
                 )
             });
+            second_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
             release_tx.send(()).unwrap();
-            assert!(matches!(first.join().unwrap(), Err("FORBIDDEN")));
-            assert!(matches!(second.join().unwrap(), Err("FORBIDDEN")));
+            let second_result = second.join().unwrap();
+            let first_result = first.join().unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert!(matches!(second_result, Err("FORBIDDEN")));
+            assert!(matches!(first_result, Err("FORBIDDEN")));
         });
-        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
