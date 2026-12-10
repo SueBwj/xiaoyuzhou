@@ -18,8 +18,8 @@ fn managed_hook(hook: &Value) -> bool {
     let Some(command) = hook.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let (marker, windows) = if let Some(encoded) =
-        command.strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+    let (marker, interpreter) = if let Some((interpreter, encoded)) =
+        command.split_once(" -NoProfile -NonInteractive -EncodedCommand ")
     {
         let Ok(bytes) = STANDARD.decode(encoded) else {
             return false;
@@ -41,12 +41,12 @@ fn managed_hook(hook: &Value) -> bool {
         else {
             return false;
         };
-        (line.to_owned(), true)
+        (line.to_owned(), Some(interpreter))
     } else {
         let Some((_, marker)) = command.rsplit_once(" # xyz-axi-managed:") else {
             return false;
         };
-        (marker.to_owned(), false)
+        (marker.to_owned(), None)
     };
     let Ok(bytes) = STANDARD.decode(marker) else {
         return false;
@@ -54,7 +54,11 @@ fn managed_hook(hook: &Value) -> bool {
     let Ok(executable) = String::from_utf8(bytes) else {
         return false;
     };
-    shell_command_for(&executable, windows).is_ok_and(|expected| expected == command)
+    match interpreter {
+        Some(interpreter) => windows_command(&executable, interpreter),
+        None => shell_command_for(&executable, false),
+    }
+    .is_ok_and(|expected| expected == command)
 }
 
 pub fn edit_json(
@@ -179,19 +183,65 @@ pub fn executable_path(exe: &Path, _path: &std::ffi::OsStr) -> Result<String, &'
     Ok(text.to_owned())
 }
 
+#[cfg(windows)]
+fn system_powershell() -> Result<String, &'static str> {
+    use std::os::windows::ffi::OsStringExt;
+    // The OS system directory avoids resolving the interpreter through a mutable PATH.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("EXECUTABLE_UNAVAILABLE");
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !path.is_file() {
+        return Err("EXECUTABLE_UNAVAILABLE");
+    }
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or("EXECUTABLE_UNAVAILABLE")
+}
+
+#[cfg(not(windows))]
+fn system_powershell() -> Result<String, &'static str> {
+    Ok(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned())
+}
+
+fn windows_command(executable: &str, interpreter: &str) -> Result<String, &'static str> {
+    if !interpreter
+        .as_bytes()
+        .get(1..3)
+        .is_some_and(|s| s == b":\\")
+        || !interpreter
+            .to_ascii_lowercase()
+            .ends_with("\\powershell.exe")
+        || interpreter.contains(|c: char| c.is_whitespace() || "\"'&|^%!?<>()".contains(c))
+    {
+        return Err("EXECUTABLE_UNAVAILABLE");
+    }
+    let marker = STANDARD.encode(executable.as_bytes());
+    let quoted = executable.replace('\'', "''");
+    let script = format!("# xyz-axi-managed:{marker}\n& '{quoted}' {AMBIENT_FLAG}");
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Ok(format!(
+        "{interpreter} -NoProfile -NonInteractive -EncodedCommand {}",
+        STANDARD.encode(bytes)
+    ))
+}
+
 fn shell_command_for(executable: &str, windows: bool) -> Result<String, &'static str> {
     if executable.is_empty() || executable.contains(['\n', '\r', '\0']) {
         return Err("EXECUTABLE_UNAVAILABLE");
     }
     let marker = STANDARD.encode(executable.as_bytes());
     if windows {
-        let quoted = executable.replace('\'', "''");
-        let script = format!("# xyz-axi-managed:{marker}\n& '{quoted}' {AMBIENT_FLAG}");
-        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        Ok(format!(
-            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
-            STANDARD.encode(bytes)
-        ))
+        windows_command(executable, &system_powershell()?)
     } else {
         let quoted = format!("'{}'", executable.replace('\'', "'\\''"));
         Ok(format!(
@@ -260,6 +310,11 @@ mod launch_tests {
     #[test]
     fn windows_encoded_command_is_owned_only_when_its_entire_script_matches() {
         let command = shell_command_for(r"C:\Program Files\xyz-axi\xyz-axi.exe", true).unwrap();
+        assert!(
+            command.starts_with(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe ")
+                || cfg!(windows)
+        );
+        assert!(windows_command("fixture", r"shadow\powershell.exe").is_err());
         let hook = json!({"type":"command","command":command});
         assert!(managed_hook(&hook));
         let mut changed = hook.clone();

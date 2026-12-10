@@ -43,6 +43,11 @@ fn powershell_and_cmd_launch_spaced_fixture_with_changed_path() {
     let script = real.join("fixture.cmd");
     std::fs::write(&script, "@echo off\r\necho synthetic home context %*\r\n").unwrap();
     std::fs::write(shadow.join("fixture.cmd"), "@echo off\r\necho wrong\r\n").unwrap();
+    std::fs::copy(
+        std::env::current_exe().unwrap(),
+        shadow.join("powershell.exe"),
+    )
+    .unwrap();
     let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let system32 = windows.join("System32");
     let powershell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
