@@ -4,6 +4,7 @@ import XiaoyuzhouExporterCore
 public struct AuthServiceDependencies: @unchecked Sendable {
     public let io: TerminalIO
     public let transport: XYZAXITransport
+    public let transcriptCDNTransport: TranscriptCDNTransport
     public let keychainOperations: KeychainItemOperations
     public let coordinationDirectory: URL?
     public let environment: [String: String]
@@ -15,6 +16,7 @@ public struct AuthServiceDependencies: @unchecked Sendable {
     public init(
         io: TerminalIO = StandardTerminalIO(),
         transport: XYZAXITransport = XYZAXIURLSessionTransport(),
+        transcriptCDNTransport: TranscriptCDNTransport = XYZAXITranscriptCDNClient(),
         keychainOperations: KeychainItemOperations = SystemKeychainOperations(),
         coordinationDirectory: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -27,6 +29,7 @@ public struct AuthServiceDependencies: @unchecked Sendable {
     ) {
         self.io = io
         self.transport = transport
+        self.transcriptCDNTransport = transcriptCDNTransport
         self.keychainOperations = keychainOperations
         self.coordinationDirectory = coordinationDirectory
         self.environment = environment
@@ -309,6 +312,15 @@ enum AuthCommands {
             account: KeychainConfiguration.defaultAccount,
             operations: dependencies.keychainOperations,
             coordinationDirectory: dir
+        )
+    }
+
+    static func makeAccountClient(dependencies: AuthServiceDependencies) throws -> XYZAXIAccountClient {
+        let coordinator = try makeCoordinator(dependencies: dependencies)
+        return XYZAXIAccountClient(
+            transport: dependencies.transport,
+            coordinator: coordinator,
+            clock: dependencies.clock
         )
     }
 
