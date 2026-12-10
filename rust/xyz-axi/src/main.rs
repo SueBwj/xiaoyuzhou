@@ -50,11 +50,17 @@ mod toon;
 #[cfg(test)]
 mod toon_tests;
 #[allow(dead_code)]
+mod write_cli;
+#[cfg(test)]
+mod write_cli_tests;
+#[allow(dead_code)]
 mod writes;
 #[cfg(test)]
 mod writes_adapter_tests;
 #[cfg(test)]
 mod writes_tests;
+#[cfg(test)]
+mod writes_transport_tests;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
