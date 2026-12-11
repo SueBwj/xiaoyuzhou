@@ -1,28 +1,19 @@
 # xiaoyuzhou
 
-`xyz-axi` is a macOS command-line interface for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, playback progress updates, episode details, read-only primary comments, local 1.0.0 history snapshots, and local or remote transcripts.
+`xyz-axi` is a Rust command-line interface for Xiaoyuzhou authentication, subscription inbox updates, episode recommendations, account listening history, listening stats, playback queue, playback progress updates, episode details, read-only primary comments, local 1.0.0 history snapshots, and local or remote transcripts.
 
 ## Build & Test
-
-```sh
-swift build
-swift test
-```
-
-The Rust workspace supports the Swift command set, including queue changes, progress updates, episode details and comments, and local and remote transcripts. Build and test Rust with:
 
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
-The Rust authentication store is separate from the Swift store, so switching implementations requires a new login. Offline tests use synthetic sessions rather than system credentials.
+Offline tests use synthetic sessions.
 
 ## AXI interface
 
-Install `skills/xiaoyuzhou/SKILL.md` as an on-demand skill. In the Rust preview, session integration is not yet available: `xyz-axi setup hooks install` refuses without changing configuration, and existing managed hooks do not provide session context. With the Rust preview executable, use `xyz-axi setup hooks status` to inspect existing configuration and `xyz-axi setup hooks uninstall` to remove managed entries; add `--scope project` for project-scoped entries. These commands are not available in the default Swift executable. Codex's shared user feature switch remains enabled after uninstall. User-scope configuration follows `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. OpenCode uses `OPENCODE_CONFIG_DIR`, or `XDG_CONFIG_HOME` when that override is absent. Ordinary commands never install hooks.
-
-The package targets macOS 14 or later.
+Install `skills/xiaoyuzhou/SKILL.md` as an on-demand skill. Use `xyz-axi setup hooks status` to inspect existing integrations and `xyz-axi setup hooks uninstall` to remove managed entries. Add `--scope project` for project-scoped entries. Hook installation and session context are currently unavailable. Codex's shared user feature switch remains enabled after uninstall. User-scope configuration follows `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. OpenCode uses `OPENCODE_CONFIG_DIR`, or `XDG_CONFIG_HOME` when that override is absent.
 
 Build and install the executable locally:
 
@@ -40,7 +31,7 @@ The default structured output is TOON 4.4.0; `--format json` selects equivalent 
 
 ### Authentication
 
-`xyz-axi auth login` signs in via the Xiaoyuzhou official app QR flow (`web-api.xiaoyuzhoufm.com` + `api.xiaoyuzhoufm.com/v1/profile/get` identity cross-check) in a local interactive terminal (`TTY_REQUIRED` and exit 1 otherwise). Credentials are saved exclusively in a dedicated non-synchronizable macOS Keychain item (`kSecAttrSynchronizable = false`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) paired with a cross-process generation and 401 single-refresh lock. Set `XYZ_AXI_KEYCHAIN_SERVICE` to isolate test Keychain items from the default service. Credentials, phone numbers, codes, and tokens are never accepted via CLI arguments or echoed in output.
+`xyz-axi auth login` signs in via the Xiaoyuzhou official app QR flow (`web-api.xiaoyuzhoufm.com` + `api.xiaoyuzhoufm.com/v1/profile/get` identity cross-check) in a local interactive terminal (`TTY_REQUIRED` and exit 1 otherwise). On macOS, credentials are saved in a dedicated non-synchronizable Keychain item (`kSecAttrSynchronizable = false`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) paired with cross-process session and refresh coordination. Credentials, phone numbers, codes, and tokens are never accepted via CLI arguments or echoed in output.
 
 `xyz-axi auth status` checks local Keychain state and, when credentials exist, performs a sanitized minimal read-only probe (`GET /v1/profile/get`) with single-refresh recovery on 401 and immediate circuit-breaking on terminal auth errors (`403`, challenge/slider, or expired refresh).
 
@@ -56,7 +47,7 @@ Running `xyz-axi` (or `xyz-axi --format json`) without a subcommand checks local
 
 ### Subscription inbox & recommendations
 
-`xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields ...]` fetches one paginated page of subscription updates (`POST /v2/inbox/list`, default `--limit 20`, range `1–100`) using the authenticated local Keychain session. In Rust, `--limit` caps the returned rows even when the service provides a larger page. `next_cursor` continues through those rows before advancing to the next service page.
+`xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields ...]` fetches one paginated page of subscription updates (`POST /v2/inbox/list`, default `--limit 20`, range `1–100`) using the authenticated local Keychain session. `--limit` caps the returned rows even when the service provides a larger page. `next_cursor` continues through those rows before advancing to the next service page.
 
 `xyz-axi recommendations list --kind hot|trending|new|editor|for-you [--cursor TOKEN] [--max-pages N] [--fields ...]` fetches recommended episodes from the three top-list charts (`GET /v1/top-list/get`), editor picks (`POST /v1/editor-pick/list-history`), and personalized discovery feed (`POST /v1/discovery-feed/list`), preserving cursor-loop detection and the 1–8 `--max-pages` budget guardrail (default `1`).
 
@@ -88,7 +79,7 @@ Both commands default to the four minimal fields `eid`, `title`, `podcast_title`
 
 `xyz-axi transcript view|search|export` accepts either `--input <file>` (local file) or `--eid <eid>` (remote episode transcript, mutually exclusive with `--input`).
 
-For `--eid <eid>`, `xyz-axi` fetches episode metadata (`GET /v1/episode/get`, resolving `transcriptMediaId`, `transcript.mediaId`, or `media.id`), requests the transcript URL (`POST /v1/episode-transcript/get`), and downloads the transcript JSON using an independent uncredentialed HTTPS client (`XYZAXITranscriptCDNClient`, limited to 10 MiB, with proxies, cookies, caches, and HTTP redirects disabled and zero account/device headers attached). Missing `transcriptMediaId` (`TRANSCRIPT_MEDIA_ID_MISSING`) is reported distinctly from episodes without a transcript (`TRANSCRIPT_NOT_AVAILABLE`).
+For `--eid <eid>`, `xyz-axi` fetches episode metadata (`GET /v1/episode/get`, resolving `transcriptMediaId`, `transcript.mediaId`, or `media.id`), requests the transcript URL (`POST /v1/episode-transcript/get`), and downloads the transcript JSON using an independent uncredentialed HTTPS client (limited to 10 MiB, with proxies, cookies, caches, and HTTP redirects disabled and zero account/device headers attached). Missing `transcriptMediaId` (`TRANSCRIPT_MEDIA_ID_MISSING`) is reported distinctly from episodes without a transcript (`TRANSCRIPT_NOT_AVAILABLE`).
 
 For local files, provide a UTF-8 JSON array of objects with nonnegative integer `startMs` (milliseconds) and `text` fields. Input must be a regular file, not a symbolic link, and is limited to 10 MiB. Segments are sorted, equal timestamps are merged in input order, and empty or control-only text is removed. No URL is fetched for `--input`. For example:
 
@@ -110,4 +101,4 @@ For an agent that supports on-demand skills, copy `skills/xiaoyuzhou` into its s
 
 ## Legacy snapshot compatibility
 
-Existing 1.0.0 JSON snapshots produced by earlier `xyz-export` versions remain readable. This release no longer builds or supplies the `xyz-export` executable: its `login` and `export` commands are unavailable in new builds, and `xyz-axi` does not generate new history snapshots. Existing files and installed binaries are not changed. The `XiaoyuzhouExporterCore` library and its regression tests remain available. See [compatibility](docs/compatibility.md) for details.
+History commands can read existing 1.0.0 JSON snapshots produced by earlier `xyz-export` versions. See [compatibility](docs/compatibility.md) for details.

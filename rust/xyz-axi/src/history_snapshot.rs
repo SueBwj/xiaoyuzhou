@@ -54,7 +54,7 @@ struct FieldsInput {
     progress_seconds: String,
 }
 
-fn swift_integer(value: &Value) -> Option<i64> {
+fn snapshot_integer(value: &Value) -> Option<i64> {
     if let Some(value) = value.as_i64() {
         return Some(value);
     }
@@ -96,7 +96,7 @@ impl Snapshot {
             let seconds = entry
                 .progress_seconds
                 .as_ref()
-                .map(|v| swift_integer(v).ok_or("Invalid export JSON"))
+                .map(|v| snapshot_integer(v).ok_or("Invalid export JSON"))
                 .transpose()?;
             let value = SnapshotProgress {
                 record_status: entry.record_status,
@@ -114,11 +114,11 @@ impl Snapshot {
         let coverage = if let Some(s) = source {
             let rows = s
                 .get("rowCount")
-                .and_then(swift_integer)
+                .and_then(snapshot_integer)
                 .and_then(|v| u64::try_from(v).ok());
             let pages = s
                 .get("pagesSucceeded")
-                .and_then(swift_integer)
+                .and_then(snapshot_integer)
                 .and_then(|v| u64::try_from(v).ok());
             let stop = s.get("stopReason").and_then(Value::as_str);
             let state = s.get("hasMoreState").and_then(Value::as_str);

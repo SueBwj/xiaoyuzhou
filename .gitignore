@@ -1,6 +1,3 @@
-.build/
 /target/
-.swiftpm/
 .DS_Store
 .infinitary-artifacts/
-*.xcodeproj
