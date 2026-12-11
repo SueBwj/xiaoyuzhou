@@ -1,15 +1,11 @@
 use crate::{
-    network::{ApiResponse, Operation},
-    writes::{self, AccountTransport},
+    network::Operation,
+    writes::{self, AccountTransport, Response},
 };
 use serde_json::json;
 
-fn response(status: u16, body: serde_json::Value) -> ApiResponse {
-    ApiResponse {
-        status,
-        headers: Default::default(),
-        body: serde_json::to_vec(&body).unwrap(),
-    }
+fn response(status: u16, body: serde_json::Value) -> Response {
+    Response { status, body }
 }
 
 #[test]
@@ -113,11 +109,7 @@ fn conflict_with_ack_stops_without_retry_but_empty_conflict_can_retry() {
             (1, Operation::PlaylistPull) => {
                 Ok(response(200, json!({"data":{"list":[],"sha":"one"}})))
             }
-            (2, Operation::PlaylistPatch) => Ok(ApiResponse {
-                status: 409,
-                headers: Default::default(),
-                body: vec![],
-            }),
+            (2, Operation::PlaylistPatch) => Ok(response(409, serde_json::Value::Null)),
             (3, Operation::PlaylistPull) => Ok(response(
                 200,
                 json!({"data":{"list":["episode-1"],"sha":"two"}}),

@@ -20,11 +20,7 @@ pub struct AccountTransport<F>(pub F);
 
 impl<F> Transport for AccountTransport<F>
 where
-    F: FnMut(
-        Operation,
-        Option<&str>,
-        Option<Vec<u8>>,
-    ) -> Result<crate::network::ApiResponse, &'static str>,
+    F: FnMut(Operation, Option<&str>, Option<Vec<u8>>) -> Result<Response, &'static str>,
 {
     fn request(
         &mut self,
@@ -35,29 +31,12 @@ where
         let body = body
             .map(|value| serde_json::to_vec(&value).map_err(|_| "INVALID_REQUEST"))
             .transpose()?;
-        let response = (self.0)(operation, query, body)?;
-        if let Some(reason) = crate::network::blocked(&response) {
-            return Err(reason);
-        }
-        let body = match serde_json::from_slice(&response.body) {
-            Ok(value) => value,
-            Err(_) if response.status == 409 && response.body.is_empty() => Value::Null,
-            Err(_) => return Err("INVALID_RESPONSE"),
-        };
-        Ok(Response {
-            status: response.status,
-            body,
-        })
+        (self.0)(operation, query, body)
     }
 }
 
 fn classify(response: &Response) -> Result<(), &'static str> {
-    let raw = crate::network::ApiResponse {
-        status: response.status,
-        headers: Default::default(),
-        body: serde_json::to_vec(&response.body).map_err(|_| "INVALID_RESPONSE")?,
-    };
-    if let Some(reason) = crate::network::blocked_with_body(raw.status, &response.body) {
+    if let Some(reason) = crate::network::blocked_with_body(response.status, &response.body) {
         return Err(reason);
     }
     if response.status == 401 || response.body.get("code").and_then(Value::as_f64) == Some(401.0) {

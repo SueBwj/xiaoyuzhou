@@ -78,6 +78,7 @@ struct ParsedBody {
     explicit_401: bool,
     terminal: Option<&'static str>,
     empty: bool,
+    null: bool,
 }
 
 fn interpret_response_body(bytes: &[u8]) -> ParsedBody {
@@ -161,12 +162,15 @@ fn interpret_response_body(bytes: &[u8]) -> ParsedBody {
             explicit_401: parsed.explicit_401,
             terminal: parsed.terminal,
             empty: false,
+            null: false,
         },
         Err(_) => ParsedBody {
             value: Err("INVALID_RESPONSE"),
             explicit_401: false,
             terminal: None,
             empty: bytes.is_empty(),
+            null: std::str::from_utf8(bytes)
+                .is_ok_and(|body| body.trim_matches([' ', '\t', '\n', '\r']) == "null"),
         },
     }
 }
@@ -461,18 +465,17 @@ where
         operation: Operation,
         query: Option<&str>,
         body: Option<Vec<u8>>,
-    ) -> TransportResult {
+    ) -> Result<crate::writes::Response, &'static str> {
         let (response, parsed) = self.request_interpreted(operation, query, body)?;
-        if matches!(operation, Operation::PlaylistPatch) && response.status == 409 {
-            let null_body = std::str::from_utf8(&response.body)
-                .is_ok_and(|body| body.trim_matches([' ', '\t', '\n', '\r']) == "null");
-            if !response.body.is_empty() && !null_body {
-                parsed.map_err(|_| "MUTATION_UNCONFIRMED")?;
-            }
+        let value = if matches!(operation, Operation::PlaylistPatch) && response.status == 409 {
+            parsed.map_err(|_| "MUTATION_UNCONFIRMED")?
         } else {
-            crate::account_reads::checked_response(response.status, parsed)?;
-        }
-        Ok(response)
+            crate::account_reads::checked_response(response.status, parsed)?
+        };
+        Ok(crate::writes::Response {
+            status: response.status,
+            body: value,
+        })
     }
 
     #[allow(dead_code)]
@@ -647,6 +650,12 @@ where
             }
         }
         self.terminal(None)?;
+        if matches!(operation, Operation::PlaylistPatch)
+            && response.status == 409
+            && (parsed.empty || parsed.null)
+        {
+            parsed.value = Ok(Value::Null);
+        }
         Ok((response, parsed.value))
     }
 }

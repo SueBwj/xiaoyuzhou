@@ -1,5 +1,5 @@
-use crate::network::{ApiResponse, Operation};
-use crate::writes::{AccountTransport, Transport};
+use crate::network::Operation;
+use crate::writes::{AccountTransport, Response, Transport};
 use serde_json::json;
 
 #[test]
@@ -11,10 +11,9 @@ fn adapter_preserves_conflict_status_and_serializes_json() {
             serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap(),
             json!({"base":"revision"})
         );
-        Ok(ApiResponse {
+        Ok(Response {
             status: 409,
-            headers: Default::default(),
-            body: Vec::new(),
+            body: serde_json::Value::Null,
         })
     });
     let result = adapter
@@ -25,4 +24,5 @@ fn adapter_preserves_conflict_status_and_serializes_json() {
         )
         .unwrap();
     assert_eq!(result.status, 409);
+    assert_eq!(result.body, serde_json::Value::Null);
 }
