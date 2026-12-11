@@ -949,8 +949,16 @@ fn episode_list_command(
             {
                 kind = Some(value)
             }
-            "--cursor" if cursor.is_none() && crate::cursor::decode(value).is_ok() => {
-                cursor = Some(value)
+            "--cursor" if cursor.is_none() => {
+                let valid = if inbox {
+                    episode_lists::valid_inbox_cursor(value)
+                } else {
+                    crate::cursor::decode(value).is_ok()
+                };
+                if !valid {
+                    return invalid("Invalid --cursor".into());
+                }
+                cursor = Some(value);
             }
             "--limit" if inbox && limit.is_none() => match value.parse::<usize>() {
                 Ok(n @ 1..=100) => limit = Some(n),
@@ -1000,6 +1008,13 @@ fn episode_list_command(
     })();
     match result {
         Ok(value) => (render(&value, format), 0),
+        Err("INBOX_PAGE_CHANGED") => error(
+            "Subscription updates changed while paging".into(),
+            "Run xyz-axi inbox list without --cursor to start from the latest updates",
+            format,
+            "INBOX_PAGE_CHANGED",
+            1,
+        ),
         Err(code) => error(
             "Episode list could not be read".into(),
             account_error_hint(code),

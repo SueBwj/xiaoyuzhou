@@ -474,6 +474,62 @@ fn approved_inbox_reports_description_length_and_actionable_cursor() {
 }
 
 #[test]
+fn inbox_limit_preserves_the_remainder_of_an_oversized_service_page() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::default();
+    let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+    coordination::commit(
+        dir.path(),
+        &store,
+        0,
+        false,
+        &serde_json::to_vec(&session).unwrap(),
+    )
+    .unwrap();
+    let changed = AtomicBool::new(false);
+    let client = AccountClient::new(dir.path(), store, |operation, _, _: HeaderMap, body: Option<Vec<u8>>| {
+        assert!(matches!(operation, Operation::InboxList));
+        let request: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let data = if let Some(key) = request.get("loadMoreKey") {
+            assert_eq!(key, &json!({"skip":3}));
+            assert_eq!(request["limit"], 7);
+            json!({"data":[{"eid":"ep-d"}]})
+        } else {
+            assert_eq!(request["limit"], 1);
+            let first = if changed.load(Ordering::Relaxed) { "new-item" } else { "ep-a" };
+            json!({"data":[{"eid":first},{"eid":"ep-b"},{"eid":"ep-c"}],"loadMoreKey":{"skip":3}})
+        };
+        Ok(ApiResponse {status:200, headers:HeaderMap::new(), body:serde_json::to_vec(&data).unwrap()})
+    }).unwrap();
+    let first = crate::episode_lists::inbox(&client, 1, None, &["eid"]).unwrap();
+    assert_eq!(first["rows"], json!([{"eid":"ep-a"}]));
+    assert_eq!(first["has_more"], true);
+    let next = first["next_cursor"].as_str().unwrap();
+    assert!(crate::episode_lists::valid_inbox_cursor(next));
+    assert!(crate::cursor::decode(next).is_err());
+
+    let second = crate::episode_lists::inbox(&client, 2, Some(next), &["eid"]).unwrap();
+    assert_eq!(second["rows"], json!([{"eid":"ep-b"},{"eid":"ep-c"}]));
+    let third =
+        crate::episode_lists::inbox(&client, 7, second["next_cursor"].as_str(), &["eid"]).unwrap();
+    assert_eq!(third["rows"], json!([{"eid":"ep-d"}]));
+    assert_eq!(third["has_more"], false);
+
+    changed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        crate::episode_lists::inbox(&client, 2, Some(next), &["eid"]),
+        Err("INBOX_PAGE_CHANGED")
+    );
+}
+
+#[test]
 fn approved_inbox_reports_refresh_after_authentication_recovery() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]

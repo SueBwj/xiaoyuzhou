@@ -5,7 +5,10 @@ use crate::{
     network::{ApiResponse, Operation},
 };
 use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::num::NonZeroUsize;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const DEFAULT_FIELDS: &[&str] = &["eid", "title", "podcast_title", "pub_date"];
@@ -110,6 +113,55 @@ fn row(
     Ok((Value::Object(selected), notice))
 }
 
+const INBOX_CURSOR_PREFIX: &str = "inbox1:";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InboxContinuation {
+    upstream: Option<Value>,
+    request_limit: NonZeroUsize,
+    consumed: NonZeroUsize,
+    prefix_digest: [u8; 32],
+}
+
+enum InboxCursor {
+    Service(Value),
+    Continuation(InboxContinuation),
+}
+
+impl InboxCursor {
+    fn decode(token: &str) -> Result<Self, &'static str> {
+        let Some(token) = token.strip_prefix(INBOX_CURSOR_PREFIX) else {
+            return cursor::decode(token).map(Self::Service);
+        };
+        let continuation: InboxContinuation =
+            serde_json::from_value(cursor::decode(token)?).map_err(|_| "INVALID_CURSOR")?;
+        if continuation.request_limit.get() > 100 {
+            return Err("INVALID_CURSOR");
+        }
+        Ok(Self::Continuation(continuation))
+    }
+}
+
+pub fn valid_inbox_cursor(token: &str) -> bool {
+    InboxCursor::decode(token).is_ok()
+}
+
+fn inbox_prefix_digest(entries: &[Value]) -> Result<[u8; 32], &'static str> {
+    // Match the displayed episode order even if mutable metadata changes between reads.
+    let identities: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .get("eid")
+                .filter(|value| value.as_str().is_some_and(|eid| !eid.is_empty()))
+                .unwrap_or(entry)
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&identities).map_err(|_| "INVALID_RESPONSE")?;
+    Ok(Sha256::digest(bytes).into())
+}
+
 pub fn inbox<S, T>(
     client: &AccountClient<S, T>,
     limit: usize,
@@ -125,9 +177,19 @@ where
     if !(1..=100).contains(&limit) {
         return Err("INVALID_LIMIT");
     }
-    let initial = input.map(cursor::decode).transpose()?;
-    let mut payload = json!({"limit":limit});
-    if let Some(value) = &initial {
+    let initial = input.map(InboxCursor::decode).transpose()?;
+    let (upstream, continuation) = match initial {
+        None => (None, None),
+        Some(InboxCursor::Service(ref upstream)) => (Some(upstream), None),
+        Some(InboxCursor::Continuation(ref continuation)) => {
+            (continuation.upstream.as_ref(), Some(continuation))
+        }
+    };
+    let request_limit = continuation
+        .map(|cursor| cursor.request_limit.get())
+        .unwrap_or(limit);
+    let mut payload = json!({"limit":request_limit});
+    if let Some(value) = upstream {
         payload["loadMoreKey"] = value.clone();
     }
     let root = client.request_json(
@@ -148,15 +210,36 @@ where
     } else {
         return Err("INVALID_RESPONSE");
     };
+    let start = if let Some(continuation) = continuation {
+        let start = continuation.consumed.get();
+        if start >= entries.len()
+            || inbox_prefix_digest(&entries[..start])? != continuation.prefix_digest
+        {
+            return Err("INBOX_PAGE_CHANGED");
+        }
+        start
+    } else {
+        0
+    };
+    let end = (start + limit).min(entries.len());
     let next = next.filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()));
-    let repeated = next.is_some() && next == initial.as_ref();
-    let next = if repeated {
+    let repeated = end == entries.len() && next.is_some() && next == upstream;
+    let next = if end < entries.len() {
+        let continuation = InboxContinuation {
+            upstream: upstream.cloned(),
+            request_limit: NonZeroUsize::new(request_limit).ok_or("INVALID_CURSOR")?,
+            consumed: NonZeroUsize::new(end).ok_or("INVALID_CURSOR")?,
+            prefix_digest: inbox_prefix_digest(&entries[..end])?,
+        };
+        let value = serde_json::to_value(continuation).map_err(|_| "INVALID_CURSOR")?;
+        Some(format!("{INBOX_CURSOR_PREFIX}{}", cursor::encode(&value)?))
+    } else if repeated {
         None
     } else {
         next.map(cursor::encode).transpose()?
     };
     let mut notices = Vec::new();
-    let rows = entries
+    let rows = entries[start..end]
         .iter()
         .map(|entry| {
             let (item, notice) = row(entry, fields, None, true)?;
