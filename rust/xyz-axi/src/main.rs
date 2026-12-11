@@ -1420,6 +1420,7 @@ mod cli_tests {
             dir: tempfile::TempDir,
             store: Store,
             calls: Arc<Mutex<Vec<String>>>,
+            queued: Arc<Mutex<bool>>,
         }
         impl AuthServices for Fixture {
             fn login(&mut self, _: bool) -> Result<(), &'static str> {
@@ -1433,11 +1434,40 @@ mod cli_tests {
             }
             fn open_client(&mut self) -> Result<CliClient, &'static str> {
                 let calls = self.calls.clone();
+                let queued = self.queued.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
                     let value = match op {
                         network::Operation::PlaylistPull => {
                             calls.lock().unwrap().push("pull".into());
-                            json!({"data":{"list":[],"sha":"rev-1"}})
+                            let list = if *queued.lock().unwrap() {
+                                vec!["episode123"]
+                            } else {
+                                vec![]
+                            };
+                            json!({"data":{"list":list,"sha":"rev-1"}})
+                        }
+                        network::Operation::PlaylistPatch => {
+                            assert_eq!(headers["x-jike-device-name"], "xyz-axi");
+                            assert_eq!(query, None);
+                            let patch: Value =
+                                serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+                            assert_eq!(patch["base"], "rev-1");
+                            let mut current = queued.lock().unwrap();
+                            if *current {
+                                assert_eq!(
+                                    patch["ops"],
+                                    json!([{"action":"rem","item":"episode123","pos":0}])
+                                );
+                                calls.lock().unwrap().push("remove".into());
+                            } else {
+                                assert_eq!(
+                                    patch["ops"],
+                                    json!([{"action":"add","item":"episode123","pos":0}])
+                                );
+                                calls.lock().unwrap().push("add".into());
+                            }
+                            *current = !*current;
+                            json!({"data":{"kind":"ACK","id":patch["id"],"sha":"rev-2"}})
                         }
                         network::Operation::EpisodeGet => {
                             assert_eq!(query, Some("episode123"));
@@ -1490,6 +1520,7 @@ mod cli_tests {
             dir,
             store,
             calls: calls.clone(),
+            queued: Arc::new(Mutex::new(false)),
         };
         let (output, code) = run(
             &args(&["queue", "remove", "episode123", "--format", "json"]),
@@ -1519,7 +1550,43 @@ mod cli_tests {
             serde_json::from_str::<Value>(&output).unwrap()["status"],
             "updated"
         );
-        assert_eq!(*calls.lock().unwrap(), ["pull", "episode", "update"]);
+        for action in ["add", "remove"] {
+            let (output, code) = run(
+                &args(&["queue", action, "episode123", "--format", "json"]),
+                false,
+                &mut fixture,
+            );
+            assert_eq!(code, 0, "{output}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap()["status"],
+                if action == "add" { "added" } else { "removed" }
+            );
+        }
+        let (output, code) = run(
+            &args(&[
+                "progress",
+                "set",
+                "--seconds",
+                "120",
+                "episode123",
+                "--format",
+                "json",
+            ]),
+            false,
+            &mut fixture,
+        );
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["status"],
+            "updated"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "pull", "episode", "update", "pull", "add", "pull", "pull", "remove", "pull",
+                "episode", "update"
+            ]
+        );
     }
 
     #[cfg(unix)]
