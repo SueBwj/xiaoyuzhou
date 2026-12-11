@@ -464,7 +464,9 @@ where
     ) -> TransportResult {
         let (response, parsed) = self.request_interpreted(operation, query, body)?;
         if matches!(operation, Operation::PlaylistPatch) && response.status == 409 {
-            if !response.body.is_empty() {
+            let null_body = std::str::from_utf8(&response.body)
+                .is_ok_and(|body| body.trim_matches([' ', '\t', '\n', '\r']) == "null");
+            if !response.body.is_empty() && !null_body {
                 parsed.map_err(|_| "MUTATION_UNCONFIRMED")?;
             }
         } else {
@@ -1568,6 +1570,56 @@ mod tests {
             Err("NETWORK_ERROR")
         ));
         assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn approved_empty_queue_conflicts_accept_json_null_but_not_damaged_json() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let session = json!({"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","deviceId":"synthetic-device"});
+        for (index, (body, expected)) in [
+            (&b""[..], true),
+            (&b" \nnull\t"[..], true),
+            (&b"nul"[..], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(index.to_string());
+            std::fs::create_dir(&path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let store = Store::default();
+            coordination::commit(
+                &path,
+                &store,
+                0,
+                false,
+                &serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let client = AccountClient::new(&path, store, move |_, _, _, _| {
+                Ok(ApiResponse {
+                    status: 409,
+                    headers: HeaderMap::new(),
+                    body: body.to_vec(),
+                })
+            })
+            .unwrap();
+            let response =
+                client.request_write_path(Operation::PlaylistPatch, None, Some(b"{}".to_vec()));
+            assert_eq!(response.is_ok(), expected, "body: {body:?}");
+            if !expected {
+                assert!(matches!(response, Err("MUTATION_UNCONFIRMED")));
+            }
+        }
     }
 
     #[test]
