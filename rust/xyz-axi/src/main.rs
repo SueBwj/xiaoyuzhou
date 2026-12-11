@@ -284,6 +284,15 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                 );
             }
         };
+        if matches!(action, hooks::Action::Install) {
+            return error(
+                "Session integration is not available; no configuration was changed".into(),
+                "Use xyz-axi setup hooks status or uninstall to inspect or remove existing configuration",
+                format,
+                "HOOKS_UNAVAILABLE",
+                1,
+            );
+        }
         let result = (|| {
             let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .ok_or("HOME_UNAVAILABLE")?;
@@ -315,7 +324,12 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             hook_files::execute(action, &paths, &executable)
         })();
         return match result {
-            Ok(value) => (render(&value, format), 0),
+            Ok(mut value) => {
+                if matches!(action, hooks::Action::Status) {
+                    value["session_context_available"] = json!(false);
+                }
+                (render(&value, format), 0)
+            }
             Err(failure) => (
                 render(
                     &json!({"code":failure.code, "error":"Session integration could not be updated", "affected":failure.affected, "help":"Inspect affected client configurations, then run xyz-axi setup hooks status and install or uninstall to repair them"}),

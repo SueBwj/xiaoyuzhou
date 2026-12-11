@@ -1,8 +1,12 @@
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
     Command::new(env!("CARGO_BIN_EXE_xyz-axi"))
         .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .output()
         .unwrap()
 }
@@ -36,14 +40,20 @@ fn approved_write_commands_validate_before_the_client_is_available() {
         assert_eq!(value["code"], "VALIDATION_ERROR");
         assert!(output.stderr.is_empty());
     }
-    for args in [
-        vec!["queue", "add", "--help"],
-        vec!["queue", "remove", "-h"],
-        vec!["progress", "set", "--help"],
+    for (args, usage) in [
+        (vec!["queue", "add", "--help"], "xyz-axi queue add <eid>"),
+        (vec!["queue", "remove", "-h"], "xyz-axi queue remove <eid>"),
+        (
+            vec!["progress", "set", "--help"],
+            "xyz-axi progress set <eid> --seconds <N>",
+        ),
     ] {
+        let mut args = args;
+        args.extend(["--format", "json"]);
         let output = run(&args);
         assert_eq!(output.status.code(), Some(0));
-        assert!(!output.stdout.is_empty());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(value["usage"].as_str().unwrap().starts_with(usage));
     }
 }
 
