@@ -1403,9 +1403,13 @@ mod cli_tests {
     fn approved_write_dispatch_uses_shared_account_transport() {
         use std::sync::{Arc, Mutex};
         #[derive(Clone)]
-        struct Store(Arc<Mutex<Option<(u64, Vec<u8>)>>>);
+        struct Store(
+            Arc<Mutex<Option<(u64, Vec<u8>)>>>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        );
         impl coordination::CredentialStore for Store {
             fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(self.0.lock().unwrap().clone())
             }
             fn save(&self, generation: u64, data: &[u8]) -> Result<(), ()> {
@@ -1519,7 +1523,10 @@ mod cli_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let store = Store(Arc::new(Mutex::new(None)));
+        let store = Store(
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
         let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
         coordination::commit(
             dir.path(),
@@ -1530,6 +1537,7 @@ mod cli_tests {
         )
         .unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let credential_reads = store.1.clone();
         let mut fixture = Fixture {
             dir,
             store,
@@ -1537,6 +1545,19 @@ mod cli_tests {
             queued: Arc::new(Mutex::new(false)),
             revision: Arc::new(Mutex::new(1)),
         };
+        let reads_before = credential_reads.load(std::sync::atomic::Ordering::SeqCst);
+        for command in [
+            vec!["progress", "set", "episode123", "--seconds", "-1"],
+            vec!["progress", "set", "episode123", "--seconds", "120", "extra"],
+        ] {
+            let (_, code) = run(&args(&command), false, &mut fixture);
+            assert_eq!(code, 2);
+            assert_eq!(
+                credential_reads.load(std::sync::atomic::Ordering::SeqCst),
+                reads_before
+            );
+            assert!(calls.lock().unwrap().is_empty());
+        }
         let (output, code) = run(
             &args(&["queue", "remove", "episode123", "--format", "json"]),
             false,
