@@ -1,21 +1,39 @@
 mod account;
+mod account_reads;
+#[cfg(test)]
+mod account_reads_tests;
 mod auth;
 mod coordination;
 #[cfg(test)]
 mod coordination_tests;
 mod credentials;
+mod cursor;
+mod episode_lists;
+#[allow(dead_code)]
+mod history_reads;
+#[allow(dead_code)]
+mod history_snapshot;
 #[allow(dead_code)]
 mod network;
 #[cfg(test)]
 mod network_tests;
+#[allow(dead_code)]
+mod pagination;
+#[allow(dead_code)]
+mod progress_reads;
 mod qr_live;
 mod qr_protocol;
 #[cfg(test)]
 mod qr_tests;
 #[allow(dead_code)]
+mod queue_reads;
+#[allow(dead_code)]
 mod sanitize;
 #[cfg(test)]
 mod sanitize_tests;
+mod snapshot_file;
+#[allow(dead_code)]
+mod stats;
 mod terminal;
 mod tokens;
 mod toon;
@@ -50,7 +68,29 @@ fn error(message: String, help: &str, format: Format, code: &str, exit: u8) -> (
     )
 }
 
+type CliStore = Box<dyn coordination::CredentialStore + Send + Sync>;
+type CliTransport = Box<
+    dyn Fn(
+            network::Operation,
+            Option<&str>,
+            reqwest::header::HeaderMap,
+            Option<Vec<u8>>,
+        ) -> Result<network::ApiResponse, &'static str>
+        + Send
+        + Sync,
+>;
+type CliClient = account::AccountClient<CliStore, CliTransport>;
+
+fn connect_account_client(
+    directory: &std::path::Path,
+    store: CliStore,
+    send: CliTransport,
+) -> Result<CliClient, &'static str> {
+    account::AccountClient::new(directory, store, send)
+}
+
 trait AuthServices {
+    fn open_client(&mut self) -> Result<CliClient, &'static str>;
     fn login(&mut self, replace: bool) -> Result<(), &'static str>;
     fn status(&mut self) -> Result<(bool, bool), &'static str>;
     fn logout(&mut self) -> Result<bool, &'static str>;
@@ -58,6 +98,20 @@ trait AuthServices {
 
 struct NativeAuth;
 impl AuthServices for NativeAuth {
+    fn open_client(&mut self) -> Result<CliClient, &'static str> {
+        let directory = coordination::default_directory().map_err(|_| "CREDENTIAL_UNREADABLE")?;
+        let transport = network::ApiClient::new().map_err(|_| "NETWORK_ERROR")?;
+        let send: CliTransport = Box::new(move |op, query, headers, body| {
+            transport
+                .send(op, query, headers, body)
+                .map_err(|_| "NETWORK_ERROR")
+        });
+        connect_account_client(
+            &directory,
+            Box::new(credentials::NativeStore) as CliStore,
+            send,
+        )
+    }
     fn login(&mut self, replace: bool) -> Result<(), &'static str> {
         auth::live_login(replace)
     }
@@ -112,6 +166,9 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if remaining.len() == 1 && matches!(remaining[0], "-v" | "-V" | "--version") {
         return (format!("{}\n", env!("CARGO_PKG_VERSION")), 0);
     }
+    if remaining.is_empty() {
+        return home(format, services);
+    }
     if remaining == ["auth"] {
         return error(
             "Missing authentication subcommand".into(),
@@ -133,11 +190,97 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             2,
         );
     }
+    if matches!(
+        remaining.as_slice(),
+        ["history", "--help" | "-h"] | ["history", "list" | "recent" | "summary", "--help" | "-h"]
+    ) {
+        let (usage, options) = match remaining.get(1).copied() {
+            Some("list") => (
+                "xyz-axi history list [--limit N] [--fields LIST] [--cursor TOKEN] | xyz-axi history list --input FILE [--limit N] [--fields LIST]",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--limit N: 1 to 100, default 20",
+                    "--fields LIST: choose output fields",
+                    "--cursor TOKEN: continue an account list",
+                ],
+            ),
+            Some("recent") => (
+                "xyz-axi history recent [--input FILE] [--fields LIST]",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--fields LIST: choose output fields",
+                ],
+            ),
+            Some("summary") => (
+                "xyz-axi history summary [--max-pages N] | xyz-axi history summary --input FILE",
+                vec![
+                    "--input FILE: local 1.0.0 export",
+                    "--max-pages N: account page budget, default 2",
+                ],
+            ),
+            _ => (
+                "xyz-axi history <list|recent|summary>",
+                vec!["Use the subcommand help for its options"],
+            ),
+        };
+        let examples = match remaining.get(1).copied() {
+            Some("list") => vec![
+                "xyz-axi history list",
+                "xyz-axi history list --input export.json",
+            ],
+            Some("recent") => vec![
+                "xyz-axi history recent",
+                "xyz-axi history recent --input export.json",
+            ],
+            Some("summary") => vec![
+                "xyz-axi history summary",
+                "xyz-axi history summary --input export.json",
+            ],
+            _ => vec![
+                "xyz-axi history list",
+                "xyz-axi history recent",
+                "xyz-axi history summary",
+            ],
+        };
+        return (
+            render(
+                &json!({"usage":usage,"description":"Read account listening history or a local 1.0.0 snapshot","options":options,"examples":examples}),
+                format,
+            ),
+            0,
+        );
+    }
+    if remaining.first() == Some(&"history") && remaining.contains(&"--input") {
+        return local_history(&remaining, format);
+    }
+    if remaining.first() == Some(&"history")
+        && matches!(remaining.get(1), Some(&"list" | &"recent" | &"summary"))
+    {
+        return account_history(&remaining, format, services);
+    }
+    if matches!(remaining.first(), Some(&"inbox" | &"recommendations")) {
+        return episode_list_command(&remaining, format, services);
+    }
+    if remaining.first() == Some(&"stats") {
+        return account_stats(&remaining, format, services);
+    }
+    if matches!(remaining.as_slice(), ["queue", "--help" | "-h"]) {
+        return (
+            render(
+                &json!({"usage":"xyz-axi queue list [--limit N] [--fields LIST]","description":"List the playback queue","examples":["xyz-axi queue list"]}),
+                format,
+            ),
+            0,
+        );
+    }
+    if remaining.first() == Some(&"queue") && remaining.get(1) == Some(&"list") {
+        return account_queue(&remaining, format, services);
+    }
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
             "description": "Xiaoyuzhou command line interface",
-            "usage": "xyz-axi auth <login|status|logout> [options]",
-            "help": "Use xyz-axi auth --help for authentication commands"
+            "usage": "xyz-axi <auth|history|stats|queue|inbox|recommendations> [options]",
+            "help": "Use a command's --help for its options"
         }),
         ["auth", "--help"] | ["auth", "-h"] => json!({
             "description": "Manage Xiaoyuzhou authentication",
@@ -323,6 +466,657 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     (render(&value, format), 0)
 }
 
+fn account_error_hint(code: &str) -> &'static str {
+    match code {
+        "NOT_LOGGED_IN" => "Run xyz-axi auth login in a local terminal",
+        "AUTH_EXPIRED" | "REFRESH_FAILED" | "SESSION_CHANGED" => {
+            "Run xyz-axi auth login --replace to restore the session"
+        }
+        "CHALLENGE_REQUIRED" => {
+            "Complete verification in the official app, then run xyz-axi auth status"
+        }
+        "FORBIDDEN" => "Check account access in the official app before retrying",
+        "CREDENTIAL_UNREADABLE" | "CREDENTIAL_SAVE_FAILED" => {
+            "Check the system credential store; if the session is inconsistent, run xyz-axi auth logout"
+        }
+        _ => "Check the account service and run xyz-axi auth status",
+    }
+}
+
+fn current_guidance() -> Result<String, &'static str> {
+    fn section<'a>(text: &'a str, start: &str, end: &str) -> Result<&'a str, &'static str> {
+        if text.matches(start).count() != 1 || text.matches(end).count() != 1 {
+            return Err("LOCAL_IO_ERROR");
+        }
+        let (_, rest) = text.split_once(start).ok_or("LOCAL_IO_ERROR")?;
+        let (body, _) = rest.split_once(end).ok_or("LOCAL_IO_ERROR")?;
+        Ok(body.trim())
+    }
+    let text = include_str!("skill_guidance.md");
+    let reads = section(
+        text,
+        "<!-- xyz-axi:reads:start -->",
+        "<!-- xyz-axi:reads:end -->",
+    )?;
+    let safety = section(
+        text,
+        "<!-- xyz-axi:safety:start -->",
+        "<!-- xyz-axi:safety:end -->",
+    )?;
+    Ok(format!("{reads}\n{safety}\n"))
+}
+
+fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
+    let bin = match std::env::current_exe() {
+        Ok(path) => {
+            let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            match base.and_then(|base| {
+                path.strip_prefix(std::path::Path::new(&base))
+                    .ok()
+                    .map(|rest| rest.to_owned())
+            }) {
+                Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+                None => path.display().to_string(),
+            }
+        }
+        Err(_) => {
+            return error(
+                "Cannot determine executable path".into(),
+                "Run xyz-axi --help",
+                format,
+                "LOCAL_IO_ERROR",
+                1,
+            );
+        }
+    };
+    let result = (|| {
+        let client = match services.open_client() {
+            Ok(client) => client,
+            Err("NOT_LOGGED_IN") => {
+                return Ok(
+                    json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"not_logged_in", "authenticated":false, "help":"Run xyz-axi auth login in a local terminal", "guidance":current_guidance()?}),
+                );
+            }
+            Err(error) => return Err(error),
+        };
+        let (stats, queue, history) = std::thread::scope(|scope| {
+            let stats = scope.spawn(|| account_reads::stats(&client));
+            let queue = scope.spawn(|| account_reads::queue(&client, 1));
+            let history = scope.spawn(|| history_reads::list(&client, None, 3, true));
+            (stats.join(), queue.join(), history.join())
+        });
+        let stats = stats.unwrap_or(Err("REQUEST_FAILED"));
+        let queue = queue.unwrap_or(Err("REQUEST_FAILED"));
+        let history = history.unwrap_or(Err("REQUEST_FAILED"));
+        client.terminal(None)?;
+        if stats.is_err() && queue.is_err() && history.is_err() {
+            return Err(stats.err().unwrap_or("REQUEST_FAILED"));
+        }
+        let degraded = stats.as_ref().map_or(true, |(value, status)| {
+            *status != 0 || value["total_played_status"] != "present"
+        }) || queue.as_ref().map_or(true, |queue| queue.revision_changed)
+            || history.as_ref().map_or(true, |(_, status)| *status != 0);
+        let mut recent = history
+            .as_ref()
+            .ok()
+            .map(|(value, _)| value["rows"].clone())
+            .unwrap_or(Value::Null);
+        if let Some(rows) = recent.as_array_mut() {
+            for row in rows {
+                if let Some(row) = row.as_object_mut() {
+                    row.retain(|key, _| history_snapshot::DEFAULT_FIELDS.contains(&key.as_str()));
+                }
+            }
+        }
+        let total = stats.as_ref().ok().map(|(value, _)| value);
+        Ok(
+            json!({"bin":bin,"description":"Xiaoyuzhou listening and podcast command line interface", "status":"authenticated", "authenticated":true,
+            "total_played_seconds":total.map(|value| value["total_played_seconds"].clone()),
+            "total_played_formatted":total.map(|value| value["total_played_formatted"].clone()),
+            "queue_count":queue.as_ref().ok().map(|queue| queue.ids.len()),
+            "queue_has_more":queue.as_ref().ok().map(|queue| queue.has_more),
+            "recent_history":recent,"degraded":degraded,"guidance":current_guidance()?}),
+        )
+    })();
+    match result {
+        Ok(mut value) => {
+            let object = value.as_object_mut().unwrap();
+            let path = object.remove("bin").unwrap();
+            let description = object.remove("description").unwrap();
+            let output = match format {
+                Format::Toon => format!(
+                    "{}{}{}",
+                    render(&json!({"bin":path}), format),
+                    render(&json!({"description":description}), format),
+                    render(&value, format)
+                ),
+                Format::Json => {
+                    let rest = serde_json::to_string(object).unwrap();
+                    format!(
+                        "{{\"bin\":{},\"description\":{},{}\n",
+                        serde_json::to_string(&path).unwrap(),
+                        serde_json::to_string(&description).unwrap(),
+                        &rest[1..]
+                    )
+                }
+            };
+            (output, 0)
+        }
+        Err(code) => error(
+            "Home summary could not be read".into(),
+            account_error_hint(code),
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn episode_list_command(
+    args: &[&str],
+    format: Format,
+    services: &mut impl AuthServices,
+) -> (String, u8) {
+    let inbox = args[0] == "inbox";
+    if (args.len() == 2 && matches!(args[1], "--help" | "-h"))
+        || (args.len() == 3 && args[1] == "list" && matches!(args[2], "--help" | "-h"))
+    {
+        return (
+            render(
+                &json!({"usage":if inbox { "xyz-axi inbox list [--limit N] [--cursor TOKEN] [--fields LIST]" } else { "xyz-axi recommendations list --kind hot|trending|new [--max-pages N] [--fields LIST] | xyz-axi recommendations list --kind editor|for-you [--cursor TOKEN] [--max-pages N] [--fields LIST]" }, "description":if inbox { "Read subscription updates" } else { "Read recommended episodes" }, "fields":episode_lists::ALLOWED_FIELDS.iter().copied().filter(|field| !inbox || *field != "rank").collect::<Vec<_>>(),"default_fields":episode_lists::DEFAULT_FIELDS}),
+                format,
+            ),
+            0,
+        );
+    }
+    let invalid = |reason: String| {
+        error(
+            reason,
+            if inbox {
+                "Valid flags: --limit, --cursor, --fields, --format, --help"
+            } else {
+                "Valid flags: --kind, --cursor, --max-pages, --fields, --format, --help"
+            },
+            format,
+            "VALIDATION_ERROR",
+            2,
+        )
+    };
+    if args.get(1) != Some(&"list") {
+        return invalid("Expected list subcommand".into());
+    }
+    let mut kind = None;
+    let mut limit = None;
+    let mut budget = None;
+    let mut cursor = None;
+    let mut fields = None;
+    let mut i = 2;
+    while i < args.len() {
+        let Some(value) = args
+            .get(i + 1)
+            .copied()
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+        else {
+            return invalid(format!("Missing value for {}", args[i]));
+        };
+        match args[i] {
+            "--kind"
+                if !inbox
+                    && kind.is_none()
+                    && ["hot", "trending", "new", "editor", "for-you"].contains(&value) =>
+            {
+                kind = Some(value)
+            }
+            "--cursor" if cursor.is_none() && crate::cursor::decode(value).is_ok() => {
+                cursor = Some(value)
+            }
+            "--limit" if inbox && limit.is_none() => match value.parse::<usize>() {
+                Ok(n @ 1..=100) => limit = Some(n),
+                _ => return invalid("--limit requires 1 to 100".into()),
+            },
+            "--max-pages" if !inbox && budget.is_none() => match value.parse::<usize>() {
+                Ok(n @ 1..=8) => budget = Some(n),
+                _ => return invalid("--max-pages requires 1 to 8".into()),
+            },
+            "--fields" if fields.is_none() => fields = Some(value),
+            _ => return invalid(format!("Unknown, duplicate or invalid option: {}", args[i])),
+        }
+        i += 2;
+    }
+    if !inbox && kind.is_none() {
+        return invalid("--kind is required".into());
+    }
+    if cursor.is_some() && matches!(kind, Some("hot" | "trending" | "new")) {
+        return invalid("--cursor is only supported for editor and for-you".into());
+    }
+    let fields: Vec<_> = fields
+        .map(|v| v.split(',').collect())
+        .unwrap_or_else(|| episode_lists::DEFAULT_FIELDS.to_vec());
+    let mut seen = std::collections::HashSet::new();
+    if fields.is_empty()
+        || fields.iter().any(|field| {
+            !episode_lists::ALLOWED_FIELDS.contains(field)
+                || (inbox && *field == "rank")
+                || !seen.insert(*field)
+        })
+    {
+        return invalid("Invalid --fields".into());
+    }
+    let result = (|| {
+        let client = services.open_client()?;
+        if inbox {
+            episode_lists::inbox(&client, limit.unwrap_or(20), cursor, &fields)
+        } else {
+            episode_lists::recommendations(
+                &client,
+                kind.unwrap(),
+                cursor,
+                budget.unwrap_or(1),
+                &fields,
+            )
+        }
+    })();
+    match result {
+        Ok(value) => (render(&value, format), 0),
+        Err(code) => error(
+            "Episode list could not be read".into(),
+            account_error_hint(code),
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn account_history(
+    args: &[&str],
+    format: Format,
+    services: &mut impl AuthServices,
+) -> (String, u8) {
+    const DEFAULT: &[&str] = &["eid", "title", "podcast_title", "progress_seconds"];
+    const ALLOWED: &[&str] = &[
+        "eid",
+        "title",
+        "podcast_title",
+        "progress_seconds",
+        "progress_status",
+        "duration_seconds",
+        "is_finished",
+        "played_at",
+    ];
+    let recent = args[1] == "recent";
+    let summary = args[1] == "summary";
+    if args.len() == 3 && matches!(args[2], "--help" | "-h") {
+        return (
+            render(
+                &json!({"usage":format!("xyz-axi history {} [--fields LIST] [--input FILE]",args[1]),"description":"Read listening history and playback progress","fields":ALLOWED,"default_fields":DEFAULT}),
+                format,
+            ),
+            0,
+        );
+    }
+    let invalid = |reason: String| {
+        error(
+            reason,
+            if summary {
+                "Valid flags: --max-pages, --format, --help"
+            } else if recent {
+                "Valid flags: --fields, --format, --help"
+            } else {
+                "Valid flags: --limit, --cursor, --fields, --format, --help"
+            },
+            format,
+            "VALIDATION_ERROR",
+            2,
+        )
+    };
+    let mut limit = None;
+    let mut cursor = None;
+    let mut fields = None;
+    let mut max_pages = None;
+    let mut i = 2;
+    while i < args.len() {
+        let Some(value) = args
+            .get(i + 1)
+            .copied()
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+        else {
+            return invalid(format!("Missing value for {}", args[i]));
+        };
+        match args[i] {
+            "--limit" if !recent && !summary && limit.is_none() => match value.parse::<usize>() {
+                Ok(n @ 1..=100) => limit = Some(n),
+                _ => return invalid("--limit requires 1 to 100".into()),
+            },
+            "--cursor"
+                if !recent
+                    && !summary
+                    && cursor.is_none()
+                    && crate::cursor::decode(value)
+                        .ok()
+                        .is_some_and(|v| v.is_string()) =>
+            {
+                cursor = Some(value)
+            }
+            "--max-pages" if summary && max_pages.is_none() => match value.parse::<usize>() {
+                Ok(n @ 1..=20) => max_pages = Some(n),
+                _ => return invalid("--max-pages requires 1 to 20".into()),
+            },
+            "--fields" if !summary && fields.is_none() => fields = Some(value),
+            _ => return invalid(format!("Unknown or duplicate option: {}", args[i])),
+        }
+        i += 2;
+    }
+    let fields: Vec<_> = fields
+        .map(|v| v.split(',').collect())
+        .unwrap_or_else(|| DEFAULT.to_vec());
+    let mut seen = std::collections::HashSet::new();
+    if fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| !ALLOWED.contains(field) || !seen.insert(*field))
+    {
+        return invalid("Invalid --fields".into());
+    }
+    let result = (|| {
+        let client = services.open_client()?;
+        if summary {
+            history_reads::summary(&client, max_pages.unwrap_or(2))
+        } else {
+            history_reads::list(
+                &client,
+                cursor,
+                if recent { 1 } else { limit.unwrap_or(20) },
+                recent,
+            )
+        }
+    })();
+    match result {
+        Ok((mut value, status)) => {
+            if let Some(token) = value.get("next_cursor").and_then(Value::as_str) {
+                value["help"] = json!([format!(
+                    "xyz-axi history list --limit {} --fields {} --cursor {}",
+                    limit.unwrap_or(20),
+                    fields.join(","),
+                    token
+                )]);
+            }
+            if let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.retain(|name, _| fields.contains(&name.as_str()));
+                    }
+                }
+            }
+            (render(&value, format), status)
+        }
+        Err(code) => error(
+            "Listening history could not be read".into(),
+            account_error_hint(code),
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn account_queue(args: &[&str], format: Format, services: &mut impl AuthServices) -> (String, u8) {
+    const DEFAULT: &[&str] = &["eid", "title", "podcast_title", "remaining_seconds"];
+    const ALLOWED: &[&str] = &[
+        "eid",
+        "title",
+        "podcast_title",
+        "remaining_seconds",
+        "progress_seconds",
+        "progress_status",
+        "duration_seconds",
+    ];
+    if args == ["queue", "list", "--help"] || args == ["queue", "list", "-h"] {
+        return (
+            render(
+                &json!({"usage":"xyz-axi queue list [--limit N] [--fields LIST] [--format toon|json]", "description":"List queued episodes with remaining duration", "fields":ALLOWED, "default_fields":DEFAULT, "limit":"1 to 100, default 20"}),
+                format,
+            ),
+            0,
+        );
+    }
+    let invalid = |reason: String| {
+        error(
+            reason,
+            "Valid flags: --limit, --fields, --format, --help",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        )
+    };
+    let mut limit = None;
+    let mut fields = None;
+    let mut i = 2;
+    while i < args.len() {
+        let Some(value) = args
+            .get(i + 1)
+            .copied()
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
+        else {
+            return invalid(format!("Missing value for {}", args[i]));
+        };
+        match args[i] {
+            "--limit" if limit.is_none() => match value.parse::<usize>() {
+                Ok(n @ 1..=100) => limit = Some(n),
+                _ => return invalid("--limit requires 1 to 100".into()),
+            },
+            "--fields" if fields.is_none() => fields = Some(value),
+            _ => return invalid(format!("Unknown or duplicate option: {}", args[i])),
+        }
+        i += 2;
+    }
+    let fields: Vec<_> = fields
+        .map(|v| v.split(',').collect())
+        .unwrap_or_else(|| DEFAULT.to_vec());
+    let mut seen = std::collections::HashSet::new();
+    if fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| !ALLOWED.contains(field) || !seen.insert(*field))
+    {
+        return invalid("Invalid --fields".into());
+    }
+    let result = (|| {
+        let client = services.open_client()?;
+        queue_reads::list(&client, limit.unwrap_or(20))
+    })();
+    match result {
+        Ok((mut value, status)) => {
+            if let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.retain(|name, _| fields.contains(&name.as_str()));
+                    }
+                }
+            }
+            (render(&value, format), status)
+        }
+        Err(code) => error(
+            "Playback queue could not be read".into(),
+            account_error_hint(code),
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn account_stats(args: &[&str], format: Format, services: &mut impl AuthServices) -> (String, u8) {
+    const DEFAULT: &[&str] = &[
+        "source",
+        "total_played_seconds",
+        "total_played_formatted",
+        "total_played_status",
+    ];
+    const ALLOWED: &[&str] = &[
+        "source",
+        "total_played_seconds",
+        "total_played_formatted",
+        "total_played_status",
+        "subscription_count",
+        "following_count",
+        "follower_count",
+        "uid_present",
+    ];
+    if args == ["stats", "--help"] || args == ["stats", "-h"] {
+        return (
+            render(
+                &json!({"description":"Read account listening statistics", "usage":"xyz-axi stats [--fields LIST] [--format toon|json]", "fields":ALLOWED,"default_fields":DEFAULT,"examples":["xyz-axi stats","xyz-axi stats --fields total_played_seconds"]}),
+                format,
+            ),
+            0,
+        );
+    }
+    let fields: Vec<&str> = match args {
+        ["stats"] => DEFAULT.to_vec(),
+        ["stats", "--fields", fields] => fields.split(',').collect(),
+        _ => {
+            return error(
+                format!(
+                    "Unknown or unsupported stats argument: {}",
+                    args.get(1).unwrap_or(&"")
+                ),
+                "Valid flags: --fields, --format, --help",
+                format,
+                "VALIDATION_ERROR",
+                2,
+            );
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    if fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| !ALLOWED.contains(field) || !seen.insert(*field))
+    {
+        return error(
+            "Invalid --fields".into(),
+            "Use xyz-axi stats --help for valid fields",
+            format,
+            "VALIDATION_ERROR",
+            2,
+        );
+    }
+    let result = (|| {
+        let client = services.open_client()?;
+        account_reads::stats(&client)
+    })();
+    match result {
+        Ok((value, status)) => {
+            let mut selected = serde_json::Map::new();
+            for field in fields {
+                selected.insert(field.into(), value[field].clone());
+            }
+            (render(&Value::Object(selected), format), status)
+        }
+        Err(code) => error(
+            "Account statistics could not be read".into(),
+            account_error_hint(code),
+            format,
+            code,
+            1,
+        ),
+    }
+}
+
+fn local_history(args: &[&str], format: Format) -> (String, u8) {
+    let invalid = |message: &str| {
+        error(
+            message.into(),
+            match args.get(1).copied() {
+                Some("summary") => "Valid flags: --input, --format, --help",
+                Some("recent") => "Valid flags: --input, --fields, --format, --help",
+                _ => "Valid flags: --input, --limit, --fields, --format, --help",
+            },
+            format,
+            "VALIDATION_ERROR",
+            2,
+        )
+    };
+    let Some(action @ ("list" | "recent" | "summary")) = args.get(1).copied() else {
+        return invalid("Unknown history command");
+    };
+    let mut input = None;
+    let mut fields = None;
+    let mut limit = if action == "recent" { 1 } else { 20 };
+    let mut limit_seen = false;
+    let mut index = 2;
+    while index < args.len() {
+        let Some(value) = args
+            .get(index + 1)
+            .copied()
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        else {
+            return invalid(&format!("Missing value for {}", args[index]));
+        };
+        match args[index] {
+            "--input" if input.is_none() && !value.contains("://") => input = Some(value),
+            "--fields" if fields.is_none() && action != "summary" => fields = Some(value),
+            "--limit" if !limit_seen && action == "list" => {
+                let Ok(number @ 1..=100) = value.parse::<usize>() else {
+                    return invalid("--limit requires 1 to 100");
+                };
+                limit = number;
+                limit_seen = true;
+            }
+            _ => {
+                return invalid(&format!(
+                    "Unknown or incompatible history option: {}",
+                    args[index]
+                ));
+            }
+        }
+        index += 2;
+    }
+    let Some(input) = input else {
+        return invalid("--input requires a local file");
+    };
+    let selected: Vec<&str> = fields
+        .map(|v| v.split(',').collect())
+        .unwrap_or_else(|| history_snapshot::DEFAULT_FIELDS.to_vec());
+    if !history_snapshot::valid_fields(&selected) {
+        return invalid("Invalid --fields");
+    }
+    let bytes = match snapshot_file::read(std::path::Path::new(input)) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            return error(
+                reason.into(),
+                "Choose a regular local 1.0.0 export file no larger than 10 MiB",
+                format,
+                "LOCAL_IO_ERROR",
+                1,
+            );
+        }
+    };
+    let snapshot = match history_snapshot::Snapshot::parse(&bytes) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            return error(
+                reason.into(),
+                "Choose a valid 1.0.0 export",
+                format,
+                "LOCAL_IO_ERROR",
+                1,
+            );
+        }
+    };
+    let result = if action == "summary" {
+        Ok(snapshot.summary())
+    } else {
+        snapshot.list(limit, &selected, action == "recent")
+    };
+    match result {
+        Ok((value, status)) => (render(&value, format), status),
+        Err(reason) => invalid(reason),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Result<Vec<String>, _> = std::env::args_os()
         .skip(1)
@@ -353,8 +1147,13 @@ mod cli_tests {
     use super::*;
     struct MemoryAuth {
         active: bool,
+        client_calls: usize,
     }
     impl AuthServices for MemoryAuth {
+        fn open_client(&mut self) -> Result<CliClient, &'static str> {
+            self.client_calls += 1;
+            Err("NOT_LOGGED_IN")
+        }
         fn login(&mut self, replace: bool) -> Result<(), &'static str> {
             if self.active && !replace {
                 return Err("SESSION_EXISTS");
@@ -373,9 +1172,348 @@ mod cli_tests {
         parts.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn approved_local_history_uses_snapshot_without_authentication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("history.json");
+        std::fs::write(&path, br#"{"schemaVersion":"1.0.0","exportedAt":"2026-01-02T00:00:00Z","metadata":{"sources":{"playHistory":{"pagesSucceeded":1,"rowCount":1,"hasMore":false,"hasMoreState":"exhausted","stopReason":"exhausted"}}},"records":{"playHistory":[{"eid":"ep-a","title":"First episode"}],"episodeProgress":[{"eid":"ep-a","recordStatus":"returned","progressSeconds":0,"fieldStates":{"progressSeconds":"present"}}]}}"#).unwrap();
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (output, code) = run(
+            &args(&[
+                "history",
+                "list",
+                "--input",
+                path.to_str().unwrap(),
+                "--format",
+                "json",
+            ]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["rows"][0]["eid"], "ep-a");
+        assert_eq!(value["rows"][0]["progress_seconds"], 0);
+        assert_eq!(value["rows"][0].as_object().unwrap().len(), 4);
+        assert!(!auth.active);
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_invalid_reads_do_not_open_account_services() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        for command in [
+            vec!["history", "list", "--fields", "bad"],
+            vec!["history", "list", "--cursor", "raw-server-cursor"],
+            vec!["inbox", "list", "--limit", "0"],
+            vec!["stats", "--bogus", "x"],
+        ] {
+            let (_, code) = run(&args(&command), false, &mut auth);
+            assert_eq!(code, 2, "{command:?}");
+        }
+        for (command, includes, excludes) in [
+            (
+                vec!["history", "summary", "--bogus", "x"],
+                "--max-pages",
+                "--limit",
+            ),
+            (
+                vec![
+                    "history",
+                    "summary",
+                    "--input",
+                    "export.json",
+                    "--bogus",
+                    "x",
+                ],
+                "--input",
+                "--fields",
+            ),
+            (
+                vec!["history", "recent", "--bogus", "x"],
+                "--fields",
+                "--cursor",
+            ),
+        ] {
+            let (output, status) = run(&args(&command), false, &mut auth);
+            assert_eq!(status, 2);
+            assert!(output.contains(includes), "{output}");
+            assert!(!output.contains(excludes), "{output}");
+        }
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_help_lists_available_commands_and_scoped_options() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (root, code) = run(&args(&["--help", "--format", "json"]), false, &mut auth);
+        assert_eq!(code, 0);
+        assert!(root.contains("recommendations"));
+        let (recent, code) = run(
+            &args(&["history", "recent", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(!recent.contains("--cursor"));
+        let (queue, code) = run(
+            &args(&["queue", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(queue.contains("queue list"));
+        let (inbox, code) = run(
+            &args(&["inbox", "list", "--help", "--format", "json"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 0);
+        assert!(!inbox.contains("rank"));
+        assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_native_client_path_reads_empty_store_without_transport() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct EmptyStore(Arc<AtomicUsize>);
+        impl coordination::CredentialStore for EmptyStore {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn save(&self, _: u64, _: &[u8]) -> Result<(), ()> {
+                unreachable!()
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                unreachable!()
+            }
+        }
+        struct Offline {
+            dir: tempfile::TempDir,
+            reads: Arc<AtomicUsize>,
+            sends: Arc<AtomicUsize>,
+        }
+        impl AuthServices for Offline {
+            fn login(&mut self, _: bool) -> Result<(), &'static str> {
+                unreachable!()
+            }
+            fn status(&mut self) -> Result<(bool, bool), &'static str> {
+                unreachable!()
+            }
+            fn logout(&mut self) -> Result<bool, &'static str> {
+                unreachable!()
+            }
+            fn open_client(&mut self) -> Result<CliClient, &'static str> {
+                let sends = self.sends.clone();
+                let transport: CliTransport = Box::new(move |_, _, _, _| {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    Err("NETWORK_ERROR")
+                });
+                connect_account_client(
+                    self.dir.path(),
+                    Box::new(EmptyStore(self.reads.clone())),
+                    transport,
+                )
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let mut services = Offline {
+            dir,
+            reads: reads.clone(),
+            sends: sends.clone(),
+        };
+        let (output, status) = run(&args(&["--format", "json"]), false, &mut services);
+        assert_eq!(status, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["status"],
+            "not_logged_in"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn approved_home_without_session_uses_no_transport() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        let (output, code) = run(&args(&["--format", "json"]), false, &mut auth);
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["status"], "not_logged_in");
+        let guidance = value["guidance"].as_str().unwrap();
+        assert!(guidance.contains("Never pass credentials"));
+        assert!(guidance.contains("xyz-axi queue list --help"));
+        assert!(!guidance.contains("xyz-axi queue add --help"));
+        assert!(!guidance.contains("xyz-axi transcript --help"));
+        assert_eq!(auth.client_calls, 1);
+    }
+
+    #[test]
+    fn approved_stats_cli_compares_complete_formats_and_request_order() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Store(Arc<Mutex<Option<(u64, Vec<u8>)>>>);
+        impl coordination::CredentialStore for Store {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn save(&self, generation: u64, bytes: &[u8]) -> Result<(), ()> {
+                *self.0.lock().unwrap() = Some((generation, bytes.to_vec()));
+                Ok(())
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                Ok(self.0.lock().unwrap().take().is_some())
+            }
+        }
+        struct Fixture {
+            dir: tempfile::TempDir,
+            store: Store,
+            calls: Arc<Mutex<Vec<String>>>,
+            fail_profile: bool,
+            total_case: u8,
+        }
+        impl AuthServices for Fixture {
+            fn login(&mut self, _: bool) -> Result<(), &'static str> {
+                unreachable!()
+            }
+            fn status(&mut self) -> Result<(bool, bool), &'static str> {
+                unreachable!()
+            }
+            fn logout(&mut self) -> Result<bool, &'static str> {
+                unreachable!()
+            }
+            fn open_client(&mut self) -> Result<CliClient, &'static str> {
+                let calls = self.calls.clone();
+                let fail_profile = self.fail_profile;
+                let total_case = self.total_case;
+                let transport: CliTransport = Box::new(move |operation, query, _, _| {
+                    let body = match operation {
+                        network::Operation::ProfileGet => {
+                            calls.lock().unwrap().push("profile".into());
+                            if fail_profile {
+                                return Err("NETWORK_ERROR");
+                            }
+                            json!({"data":{"uid":"user-a"}})
+                        }
+                        network::Operation::UserStatsGet => {
+                            assert_eq!(query, Some("user-a"));
+                            calls.lock().unwrap().push("stats".into());
+                            match total_case {
+                                1 => json!({"data":{}}),
+                                2 => json!({"data":{"totalPlayedSeconds":null}}),
+                                _ => json!({"data":{"totalPlayedSeconds":0,"subscriptionCount":3}}),
+                            }
+                        }
+                        network::Operation::PlaylistPull => {
+                            json!({"data":{"list":[],"sha":"rev-1"}})
+                        }
+                        network::Operation::HistoryList => json!({"data":[]}),
+                        _ => panic!("unexpected request"),
+                    };
+                    Ok(network::ApiResponse {
+                        status: 200,
+                        headers: reqwest::header::HeaderMap::new(),
+                        body: serde_json::to_vec(&body).unwrap(),
+                    })
+                });
+                account::AccountClient::new(
+                    self.dir.path(),
+                    Box::new(self.store.clone()) as CliStore,
+                    transport,
+                )
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store(Arc::new(Mutex::new(None)));
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut auth = Fixture {
+            dir,
+            store,
+            calls: calls.clone(),
+            fail_profile: false,
+            total_case: 0,
+        };
+        let (output, status) = run(&args(&["stats", "--format", "json"]), false, &mut auth);
+        assert_eq!(status, 0);
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            value,
+            json!({"source":"account", "total_played_seconds":0, "total_played_formatted":"0h 0m", "total_played_status":"present"})
+        );
+        let (toon, status) = run(&args(&["stats"]), false, &mut auth);
+        assert_eq!(status, 0);
+        assert_eq!(
+            toon,
+            "source: account\ntotal_played_formatted: 0h 0m\ntotal_played_seconds: 0\ntotal_played_status: present\n"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["profile", "stats", "profile", "stats"]
+        );
+        auth.fail_profile = true;
+        let (output, status) = run(&args(&["--format", "json"]), false, &mut auth);
+        assert_eq!(status, 0);
+        let home: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(home["degraded"], true);
+        assert_eq!(home["total_played_seconds"], Value::Null);
+        assert_eq!(home["queue_count"], 0);
+        assert_eq!(home["recent_history"], json!([]));
+        auth.fail_profile = false;
+        for case in [1, 2] {
+            auth.total_case = case;
+            let (output, status) = run(&args(&["--format", "json"]), false, &mut auth);
+            assert_eq!(status, 0);
+            let home: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(home["degraded"], true);
+            assert_eq!(home["total_played_seconds"], Value::Null);
+        }
+    }
+
     #[test]
     fn replacement_and_logout_are_structured() {
-        let mut auth = MemoryAuth { active: true };
+        let mut auth = MemoryAuth {
+            active: true,
+            client_calls: 0,
+        };
         let (rejected, code) = run(
             &args(&["auth", "login", "--format", "json"]),
             true,

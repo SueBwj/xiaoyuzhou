@@ -353,7 +353,26 @@ pub fn blocked(response: &ApiResponse) -> Option<&'static str> {
     let body: serde_json::Value =
         serde_json::from_slice(&response.body).unwrap_or(serde_json::Value::Null);
     let code = body.get("code").and_then(serde_json::Value::as_i64);
-    if code == Some(1003) {
+    blocked_with_codes(
+        response.status,
+        &body,
+        code == Some(1003),
+        code == Some(403),
+    )
+}
+
+pub fn blocked_with_body(status: u16, body: &serde_json::Value) -> Option<&'static str> {
+    let code = body.get("code").and_then(serde_json::Value::as_f64);
+    blocked_with_codes(status, body, code == Some(1003.0), code == Some(403.0))
+}
+
+fn blocked_with_codes(
+    status: u16,
+    body: &serde_json::Value,
+    challenge: bool,
+    forbidden: bool,
+) -> Option<&'static str> {
+    if challenge {
         return Some("CHALLENGE_REQUIRED");
     }
     let tag = ["error", "type", "reason"]
@@ -371,7 +390,7 @@ pub fn blocked(response: &ApiResponse) -> Option<&'static str> {
     {
         return Some("CHALLENGE_REQUIRED");
     }
-    if response.status == 403 || code == Some(403) {
+    if status == 403 || forbidden {
         return Some("FORBIDDEN");
     }
     None

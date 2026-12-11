@@ -156,6 +156,26 @@ fn identity(response: crate::network::ApiResponse) -> Result<String, &'static st
 mod tests {
     use super::*;
     #[test]
+    fn approved_identity_service_codes_do_not_round_into_terminal_errors() {
+        for code in ["403.00000000000000001", "1003.00000000000000001"] {
+            let response = crate::network::ApiResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: format!(r#"{{"code":{code},"data":{{"uid":"listener-1"}}}}"#).into_bytes(),
+            };
+            assert_eq!(identity(response), Ok("listener-1".to_owned()));
+        }
+        for (code, reason) in [(403, "FORBIDDEN"), (1003, "CHALLENGE_REQUIRED")] {
+            let response = crate::network::ApiResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: format!(r#"{{"code":{code},"data":{{"uid":"listener-1"}}}}"#).into_bytes(),
+            };
+            assert_eq!(identity(response), Err(reason));
+        }
+    }
+
+    #[test]
     fn identity_parser_rejects_challenge() {
         let response = |status, data: Value| crate::network::ApiResponse {
             status,

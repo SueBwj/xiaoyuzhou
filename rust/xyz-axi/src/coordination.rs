@@ -8,6 +8,18 @@ pub trait CredentialStore {
     fn delete(&self) -> Result<bool, ()>;
 }
 
+impl<T: CredentialStore + ?Sized> CredentialStore for Box<T> {
+    fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+        (**self).load()
+    }
+    fn save(&self, generation: u64, secret: &[u8]) -> Result<(), ()> {
+        (**self).save(generation, secret)
+    }
+    fn delete(&self) -> Result<bool, ()> {
+        (**self).delete()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RefreshError {
     Storage,
@@ -190,6 +202,17 @@ fn checked_load<S: CredentialStore>(
     }
 }
 
+pub fn with_session<S: CredentialStore, R>(
+    directory: &Path,
+    store: &S,
+    action: impl FnOnce(Option<Vec<u8>>) -> R,
+) -> Result<R, RefreshError> {
+    let file = open_lock(directory)?;
+    file.lock().map_err(|_| RefreshError::Storage)?;
+    let state = read_state(directory)?;
+    Ok(action(checked_load(store, state)?))
+}
+
 pub fn load_session<S: CredentialStore>(
     directory: &Path,
     store: &S,
@@ -264,11 +287,33 @@ pub fn logout<S: CredentialStore>(directory: &Path, store: &S) -> Result<bool, R
     }
 }
 
+pub enum RefreshDispatchError {
+    NotSent,
+    Sent,
+}
+
+#[allow(dead_code)]
 pub fn refresh_once<S: CredentialStore>(
     directory: &Path,
     store: &S,
     observed_generation: u64,
     refresh: impl FnOnce(&[u8]) -> Result<Vec<u8>, ()>,
+) -> Result<(u64, Vec<u8>), RefreshError> {
+    refresh_once_guarded(
+        directory,
+        store,
+        observed_generation,
+        || Ok(()),
+        |current| refresh(current).map_err(|_| RefreshDispatchError::Sent),
+    )
+}
+
+pub fn refresh_once_guarded<S: CredentialStore>(
+    directory: &Path,
+    store: &S,
+    observed_generation: u64,
+    preflight: impl FnOnce() -> Result<(), ()>,
+    refresh: impl FnOnce(&[u8]) -> Result<Vec<u8>, RefreshDispatchError>,
 ) -> Result<(u64, Vec<u8>), RefreshError> {
     let file = open_lock(directory)?;
     file.lock().map_err(|_| RefreshError::Storage)?;
@@ -283,6 +328,7 @@ pub fn refresh_once<S: CredentialStore>(
     if state.pending {
         return Err(RefreshError::Pending);
     }
+    preflight().map_err(|_| RefreshError::Refresh)?;
     let next = state
         .generation
         .checked_add(1)
@@ -294,7 +340,15 @@ pub fn refresh_once<S: CredentialStore>(
             ..state
         },
     )?;
-    let replacement = refresh(&current).map_err(|_| RefreshError::Refresh)?;
+    let replacement = match refresh(&current) {
+        Ok(value) => value,
+        Err(error) => {
+            if matches!(error, RefreshDispatchError::NotSent) {
+                write_state(directory, state)?;
+            }
+            return Err(RefreshError::Refresh);
+        }
+    };
     store
         .save(next, &replacement)
         .map_err(|_| RefreshError::Storage)?;
