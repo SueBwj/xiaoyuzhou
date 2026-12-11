@@ -1429,6 +1429,7 @@ mod cli_tests {
             always_conflict: Arc<Mutex<bool>>,
             expire_operation: Option<network::Operation>,
             repeated_401: bool,
+            failure_mode: Option<&'static str>,
             writes: Arc<Mutex<Vec<(Option<String>, Option<Vec<u8>>, reqwest::header::HeaderMap)>>>,
         }
         impl AuthServices for Fixture {
@@ -1448,6 +1449,9 @@ mod cli_tests {
                 let always_conflict = self.always_conflict.clone();
                 let expire_operation = self.expire_operation;
                 let repeated_401 = self.repeated_401;
+                let failure_mode = self.failure_mode;
+                let other_login_store = self.store.clone();
+                let other_login_dir = self.dir.path().to_path_buf();
                 let writes = self.writes.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
                     if matches!(
@@ -1459,6 +1463,42 @@ mod cli_tests {
                         let mut stable_headers = headers.clone();
                         stable_headers.remove("x-jike-access-token");
                         seen.push((query.map(str::to_owned), body.clone(), stable_headers));
+                        if failure_mode == Some("changed-login") && seen.len() == 1 {
+                            let replacement = json!({"accessToken":"other-access","refreshToken":"other-refresh","deviceId":"other-device"});
+                            coordination::commit(
+                                &other_login_dir,
+                                &other_login_store,
+                                1,
+                                true,
+                                &serde_json::to_vec(&replacement).unwrap(),
+                            )
+                            .unwrap();
+                            calls.lock().unwrap().push("changed-login".into());
+                            return Ok(network::ApiResponse {
+                                status: 401,
+                                headers: Default::default(),
+                                body: br#"{"code":401}"#.to_vec(),
+                            });
+                        }
+                        if matches!(
+                            failure_mode,
+                            Some("contradictory" | "ambiguous" | "timeout")
+                        ) {
+                            calls.lock().unwrap().push("failed-write".into());
+                            return match failure_mode.unwrap() {
+                                "timeout" => Err("NETWORK_ERROR"),
+                                "contradictory" => Ok(network::ApiResponse {
+                                    status: 409,
+                                    headers: Default::default(),
+                                    body: br#"{"data":{"kind":"ACK"}}"#.to_vec(),
+                                }),
+                                _ => Ok(network::ApiResponse {
+                                    status: 200,
+                                    headers: Default::default(),
+                                    body: b"not json".to_vec(),
+                                }),
+                            };
+                        }
                         if expire_operation.is_some_and(|target| {
                             std::mem::discriminant(&target) == std::mem::discriminant(&op)
                         }) && (seen.len() == 1 || repeated_401)
@@ -1478,6 +1518,9 @@ mod cli_tests {
                         }
                         network::Operation::PlaylistPull => {
                             calls.lock().unwrap().push("pull".into());
+                            if failure_mode == Some("readback") && *queued.lock().unwrap() {
+                                return Err("NETWORK_ERROR");
+                            }
                             let list = if *queued.lock().unwrap() {
                                 vec!["episode123"]
                             } else {
@@ -1580,6 +1623,7 @@ mod cli_tests {
             always_conflict: Arc::new(Mutex::new(false)),
             expire_operation: None,
             repeated_401: false,
+            failure_mode: None,
             writes: Arc::new(Mutex::new(Vec::new())),
         };
         let reads_before = credential_reads.load(std::sync::atomic::Ordering::SeqCst);
@@ -1730,6 +1774,7 @@ mod cli_tests {
                     always_conflict: Arc::new(Mutex::new(false)),
                     expire_operation: Some(operation),
                     repeated_401,
+                    failure_mode: None,
                     writes: writes.clone(),
                 };
                 let (output, code) = run(&args(&command), false, &mut fixture);
@@ -1747,6 +1792,81 @@ mod cli_tests {
                 let writes = writes.lock().unwrap();
                 assert_eq!(writes.len(), 2);
                 assert_eq!(writes[0], writes[1]);
+            }
+        }
+        for mode in [
+            "contradictory",
+            "ambiguous",
+            "timeout",
+            "readback",
+            "changed-login",
+        ] {
+            for progress in [false, true] {
+                if progress && mode == "readback" {
+                    continue;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                let store = Store(
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                coordination::commit(
+                    dir.path(),
+                    &store,
+                    0,
+                    false,
+                    &serde_json::to_vec(&session).unwrap(),
+                )
+                .unwrap();
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let writes = Arc::new(Mutex::new(Vec::new()));
+                let mut fixture = Fixture {
+                    dir,
+                    store,
+                    calls: calls.clone(),
+                    queued: Arc::new(Mutex::new(false)),
+                    revision: Arc::new(Mutex::new(2)),
+                    always_conflict: Arc::new(Mutex::new(false)),
+                    expire_operation: None,
+                    repeated_401: false,
+                    failure_mode: Some(mode),
+                    writes: writes.clone(),
+                };
+                let command = if progress {
+                    vec![
+                        "progress",
+                        "set",
+                        "episode123",
+                        "--seconds",
+                        "120",
+                        "--format",
+                        "json",
+                    ]
+                } else {
+                    vec!["queue", "add", "episode123", "--format", "json"]
+                };
+                let (output, code) = run(&args(&command), false, &mut fixture);
+                assert_eq!(code, 1, "{mode}: {output}");
+                if mode == "changed-login" {
+                    assert!(output.contains("SESSION_CHANGED"), "{output}");
+                }
+                let expected = if mode == "readback" {
+                    vec!["pull", "add", "pull"]
+                } else if mode == "changed-login" {
+                    vec![if progress { "episode" } else { "pull" }, "changed-login"]
+                } else if progress {
+                    vec!["episode", "failed-write"]
+                } else {
+                    vec!["pull", "failed-write"]
+                };
+                assert_eq!(*calls.lock().unwrap(), expected, "{mode}");
+                assert_eq!(writes.lock().unwrap().len(), 1, "{mode}");
             }
         }
     }
