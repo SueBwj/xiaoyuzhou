@@ -14,11 +14,12 @@ use windows_sys::Win32::{
         },
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
         GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, GetVolumeInformationByHandleW, MoveFileW,
-        READ_CONTROL,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo,
+        GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -163,18 +164,71 @@ fn verify_private(handle: HANDLE, sid: &str) -> Result<(), &'static str> {
     }
 }
 
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut core::ffi::c_void,
+    security_quality_of_service: *mut core::ffi::c_void,
+}
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        handle: *mut HANDLE,
+        access: u32,
+        attributes: *mut ObjectAttributes,
+        io: *mut IoStatusBlock,
+        allocation: *const i64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const core::ffi::c_void,
+        ea_length: u32,
+    ) -> i32;
+}
+
 pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
     use std::io::Write;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temp = parent.join(format!(".xyz-axi-{}", uuid::Uuid::new_v4()));
-    let temp_wide = wide(temp.as_os_str())?;
-    let target_wide = wide(path.as_os_str())?;
+    let target = path.file_name().ok_or("Invalid export path")?;
+    let target: Vec<u16> = target.encode_wide().collect();
+    if target.is_empty() || target.contains(&0) {
+        return Err("Invalid export path");
+    }
+    let parent_wide = wide(parent.as_os_str())?;
     let sid = user_sid()?;
     let sddl = wide(OsStr::new(&format!("O:{sid}D:P(A;;FA;;;{sid})")))?;
     unsafe {
+        let parent = CreateFileW(
+            parent_wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        );
+        if parent == INVALID_HANDLE_VALUE {
+            return Err("Cannot open export directory");
+        }
+        let parent = OwnedHandle(parent);
         let mut descriptor = ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -186,34 +240,82 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
             return Err("Cannot protect export");
         }
         let descriptor = LocalMemory(descriptor);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
+        let mut name: Vec<u16> = format!(".xyz-axi-{}", uuid::Uuid::new_v4())
+            .encode_utf16()
+            .collect();
+        let length = u16::try_from(name.len() * 2).map_err(|_| "Invalid export path")?;
+        let mut unicode = UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: name.as_mut_ptr(),
         };
-        let handle = CreateFileW(
-            temp_wide.as_ptr(),
-            GENERIC_WRITE | READ_CONTROL,
-            0,
-            &attributes,
-            CREATE_NEW,
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: parent.0,
+            object_name: &mut unicode,
+            attributes: 0x40,
+            security_descriptor: descriptor.0,
+            security_quality_of_service: ptr::null_mut(),
+        };
+        let mut io = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut handle = ptr::null_mut();
+        // Relative creation and rename keep both operations on the same opened directory.
+        let status = NtCreateFile(
+            &mut handle,
+            GENERIC_WRITE | READ_CONTROL | 0x00010000 | 0x00100000,
+            &mut attributes,
+            &mut io,
+            ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
+            0,
+            2,
+            0x00200000 | 0x20 | 0x40,
+            ptr::null(),
+            0,
         );
-        if handle == INVALID_HANDLE_VALUE {
+        if status < 0 || handle.is_null() {
             return Err("Cannot create export");
         }
         let mut file = std::fs::File::from_raw_handle(handle);
         let result = verify_private(handle, &sid)
             .and_then(|_| file.write_all(data).map_err(|_| "Cannot write export"))
-            .and_then(|_| file.sync_all().map_err(|_| "Cannot sync export"));
-        drop(file);
-        if result.is_ok() && MoveFileW(temp_wide.as_ptr(), target_wide.as_ptr()) == 0 {
-            let _ = std::fs::remove_file(&temp);
-            return Err("Cannot commit export; destination may already exist");
-        }
+            .and_then(|_| file.sync_all().map_err(|_| "Cannot sync export"))
+            .and_then(|_| {
+                let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName)
+                    .checked_add(target.len() * 2)
+                    .ok_or("Invalid export path")?
+                    .max(std::mem::size_of::<FILE_RENAME_INFO>());
+                let length = u32::try_from(size).map_err(|_| "Invalid export path")?;
+                let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+                let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+                (*info).Anonymous.ReplaceIfExists = false;
+                (*info).RootDirectory = parent.0;
+                (*info).FileNameLength =
+                    u32::try_from(target.len() * 2).map_err(|_| "Invalid export path")?;
+                ptr::copy_nonoverlapping(
+                    target.as_ptr(),
+                    ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                    target.len(),
+                );
+                if SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), length) == 0 {
+                    return Err("Cannot commit export; destination may already exist");
+                }
+                Ok(())
+            });
         if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            if SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            ) == 0
+            {
+                return Err("Cannot remove temporary export");
+            }
         }
         result
     }
@@ -241,6 +343,45 @@ mod tests {
             let result = String::from_utf16(std::slice::from_raw_parts(text, length)).unwrap();
             drop(owned);
             result
+        }
+    }
+
+    #[test]
+    fn approved_private_export_rejects_nonexclusive_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wide(dir.path().join("nonexclusive.md").as_os_str()).unwrap();
+        let sid = user_sid().unwrap();
+        let sddl = wide(OsStr::new(&format!("O:{sid}D:P(A;;FA;;;WD)"))).unwrap();
+        unsafe {
+            let mut descriptor = ptr::null_mut();
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut()
+                ),
+                0
+            );
+            let descriptor = LocalMemory(descriptor);
+            let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                    as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: 0,
+            };
+            let handle = CreateFileW(
+                path.as_ptr(),
+                READ_CONTROL,
+                0,
+                &attributes,
+                windows_sys::Win32::Storage::FileSystem::CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            );
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let handle = OwnedHandle(handle);
+            assert!(verify_private(handle.0, &sid).is_err());
         }
     }
 

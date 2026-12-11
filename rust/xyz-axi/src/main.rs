@@ -544,6 +544,10 @@ fn account_error_hint(code: &str) -> &'static str {
 }
 
 fn current_guidance() -> Result<String, &'static str> {
+    guidance_from(include_str!("skill_guidance.md"))
+}
+
+fn guidance_from(text: &str) -> Result<String, &'static str> {
     fn section<'a>(text: &'a str, start: &str, end: &str) -> Result<&'a str, &'static str> {
         if text.matches(start).count() != 1 || text.matches(end).count() != 1 {
             return Err("LOCAL_IO_ERROR");
@@ -552,7 +556,6 @@ fn current_guidance() -> Result<String, &'static str> {
         let (body, _) = rest.split_once(end).ok_or("LOCAL_IO_ERROR")?;
         Ok(body.trim())
     }
-    let text = include_str!("skill_guidance.md");
     let reads = section(
         text,
         "<!-- xyz-axi:reads:start -->",
@@ -563,17 +566,7 @@ fn current_guidance() -> Result<String, &'static str> {
         "<!-- xyz-axi:safety:start -->",
         "<!-- xyz-axi:safety:end -->",
     )?;
-    let additional = section(
-        text,
-        "<!-- xyz-axi:additional:start -->",
-        "<!-- xyz-axi:additional:end -->",
-    )?;
-    let (_, episode) = additional
-        .split_once("Run `xyz-axi episode --help`")
-        .ok_or("LOCAL_IO_ERROR")?;
-    Ok(format!(
-        "{reads}\nRun `xyz-axi episode --help`{episode}\n{safety}\n"
-    ))
+    Ok(format!("{reads}\n{safety}\n"))
 }
 
 fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
@@ -1320,6 +1313,20 @@ mod cli_tests {
             assert!(!output.contains(excludes), "{output}");
         }
         assert_eq!(auth.client_calls, 0);
+    }
+
+    #[test]
+    fn approved_home_guidance_survives_episode_wording_changes() {
+        let text = include_str!("skill_guidance.md").replace(
+            "Run `xyz-axi episode --help`",
+            "Explore `xyz-axi episode --help`",
+        );
+        let result = guidance_from(&text);
+        assert!(result.is_ok());
+        let guidance = result.unwrap();
+        assert!(guidance.contains("Explore `xyz-axi episode --help`"));
+        assert!(guidance.contains("xyz-axi transcript --help"));
+        assert!(!guidance.contains("xyz-axi queue add --help"));
     }
 
     #[test]

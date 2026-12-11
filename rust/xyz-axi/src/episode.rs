@@ -448,7 +448,7 @@ mod tests {
         let result = run(&["view", "ep-100"], |_, _, _| Ok(response(emoji.clone()))).unwrap();
         assert_eq!(result["description_characters"], 1001);
         assert_eq!(result["description"], family.repeat(1000));
-        let markup = json!({"data":{"eid":"ep-100","description":"<script>if (a < b) { run(); }</script><p title=\"a > b\">Visible notes</p>","duration":12.0}});
+        let markup = json!({"data":{"eid":"ep-100","description":"<script>if (a < b) { run(); }</script><!-- editor's note --><p title=\"a > b\">Visible notes</p>","duration":12.0}});
         let result = run(&["view", "ep-100"], |_, _, _| Ok(response(markup.clone()))).unwrap();
         assert_eq!(result["description"], "Visible notes");
         assert_eq!(result["description_characters"], 13);

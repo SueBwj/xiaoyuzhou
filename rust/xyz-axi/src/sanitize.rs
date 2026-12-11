@@ -88,6 +88,13 @@ pub fn html_text(raw: &str) -> String {
                 continue;
             }
         }
+        if input[i..].starts_with("<!--") {
+            if let Some(end) = input[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
         if input.as_bytes()[i] == b'<' {
             let mut quote = None;
             let end = input.as_bytes()[i + 1..]
