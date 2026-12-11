@@ -43,6 +43,8 @@ mod queue_reads;
 mod sanitize;
 #[cfg(test)]
 mod sanitize_tests;
+#[allow(dead_code)]
+mod session_gate;
 mod snapshot_file;
 #[allow(dead_code)]
 mod stats;
