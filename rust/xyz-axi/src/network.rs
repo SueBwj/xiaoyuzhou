@@ -4,6 +4,17 @@ use url::Url;
 
 const LIMIT: usize = 10 * 1024 * 1024;
 
+pub(crate) fn valid_episode_id(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Operation {
     QrCreate,
@@ -131,12 +142,7 @@ impl Operation {
             if value.is_empty() || value.trim() != value {
                 return Err("invalid query");
             }
-            if allowed == Some("eid")
-                && (value.len() > 128
-                    || !value
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
-            {
+            if allowed == Some("eid") && !valid_episode_id(value) {
                 return Err("invalid episode id");
             }
             if allowed == Some("category")

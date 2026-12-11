@@ -20,7 +20,7 @@ The Rust authentication store is separate from the Swift store, so switching imp
 
 ## AXI interface
 
-Install `skills/xiaoyuzhou/SKILL.md` as an on-demand skill. Session integration is not yet available: `xyz-axi setup hooks install` refuses without changing configuration, and existing managed hooks do not provide session context. Use `xyz-axi setup hooks status` to inspect existing configuration and `xyz-axi setup hooks uninstall` to remove managed entries; add `--scope project` for project-scoped entries. Codex's shared user feature switch remains enabled after uninstall. User-scope configuration follows `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. OpenCode uses `OPENCODE_CONFIG_DIR`, or `XDG_CONFIG_HOME` when that override is absent. Ordinary commands never install hooks.
+Install `skills/xiaoyuzhou/SKILL.md` as an on-demand skill. In the Rust preview, session integration is not yet available: `xyz-axi setup hooks install` refuses without changing configuration, and existing managed hooks do not provide session context. With the Rust preview executable, use `xyz-axi setup hooks status` to inspect existing configuration and `xyz-axi setup hooks uninstall` to remove managed entries; add `--scope project` for project-scoped entries. These commands are not available in the default Swift executable. Codex's shared user feature switch remains enabled after uninstall. User-scope configuration follows `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. OpenCode uses `OPENCODE_CONFIG_DIR`, or `XDG_CONFIG_HOME` when that override is absent. Ordinary commands never install hooks.
 
 The package targets macOS 14 or later.
 
