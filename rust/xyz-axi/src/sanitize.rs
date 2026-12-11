@@ -71,12 +71,42 @@ pub fn html_text(raw: &str) -> String {
         return input;
     }
     let mut output = String::with_capacity(input.len());
+    let lower_input = input.to_ascii_lowercase();
     let mut i = 0;
     let mut suppressed: Option<String> = None;
     let mut anchor: Option<(usize, String)> = None;
     while i < input.len() {
+        if let Some(active) = &suppressed {
+            let needle = format!("</{active}");
+            let Some(offset) = lower_input[i..].find(&needle) else {
+                break;
+            };
+            i += offset;
+            let next = lower_input.as_bytes().get(i + needle.len());
+            if !next.is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
+                i += needle.len();
+                continue;
+            }
+        }
         if input.as_bytes()[i] == b'<' {
-            if let Some(end) = input[i..].find('>') {
+            let mut quote = None;
+            let end = input.as_bytes()[i + 1..]
+                .iter()
+                .position(|&b| {
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                        false
+                    } else if b == b'\'' || b == b'"' {
+                        quote = Some(b);
+                        false
+                    } else {
+                        b == b'>'
+                    }
+                })
+                .map(|n| n + 1);
+            if let Some(end) = end {
                 let tag = &input[i + 1..i + end];
                 let trimmed = tag.trim();
                 let closing = trimmed.starts_with('/');

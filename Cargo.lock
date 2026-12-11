@@ -2532,6 +2532,7 @@ dependencies = [
  "security-framework-sys",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "unicode-segmentation",
  "url",

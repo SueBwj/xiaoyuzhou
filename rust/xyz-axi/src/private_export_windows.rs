@@ -7,13 +7,19 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
+        ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
+            ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
-    Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, MoveFileW},
+    Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, GetVolumeInformationByHandleW, MoveFileW,
+        READ_CONTROL,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -80,6 +86,83 @@ fn user_sid() -> Result<String, &'static str> {
     }
 }
 
+fn verify_private(handle: HANDLE, sid: &str) -> Result<(), &'static str> {
+    unsafe {
+        const FILE_PERSISTENT_ACLS: u32 = 0x00000008;
+        let mut flags = 0;
+        if GetVolumeInformationByHandleW(
+            handle,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        ) == 0
+            || flags & FILE_PERSISTENT_ACLS == 0
+        {
+            return Err("Cannot verify private export");
+        }
+        let mut expected = ptr::null_mut();
+        let sid = wide(OsStr::new(sid))?;
+        if ConvertStringSidToSidW(sid.as_ptr(), &mut expected) == 0 {
+            return Err("Cannot verify private export");
+        }
+        let expected = LocalMemory(expected);
+        let mut owner = ptr::null_mut();
+        let mut dacl = ptr::null_mut();
+        let mut descriptor = ptr::null_mut();
+        if GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        ) != 0
+        {
+            return Err("Cannot verify private export");
+        }
+        let descriptor = LocalMemory(descriptor);
+        if owner.is_null() || dacl.is_null() || EqualSid(owner, expected.0) == 0 {
+            return Err("Cannot verify private export");
+        }
+        let mut control = 0;
+        let mut revision = 0;
+        if GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
+            || control & SE_DACL_PROTECTED == 0
+        {
+            return Err("Cannot verify private export");
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+            || info.AceCount != 1
+        {
+            return Err("Cannot verify private export");
+        }
+        let mut ace = ptr::null_mut();
+        if GetAce(dacl, 0, &mut ace) == 0 || ace.is_null() {
+            return Err("Cannot verify private export");
+        }
+        let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+        if ace.Header.AceType != 0
+            || ace.Header.AceFlags != 0
+            || EqualSid((&ace.SidStart as *const u32).cast_mut().cast(), expected.0) == 0
+        {
+            return Err("Cannot verify private export");
+        }
+        Ok(())
+    }
+}
+
 pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
     use std::io::Write;
     let parent = path
@@ -110,7 +193,7 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
         };
         let handle = CreateFileW(
             temp_wide.as_ptr(),
-            GENERIC_WRITE,
+            GENERIC_WRITE | READ_CONTROL,
             0,
             &attributes,
             CREATE_NEW,
@@ -121,9 +204,8 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
             return Err("Cannot create export");
         }
         let mut file = std::fs::File::from_raw_handle(handle);
-        let result = file
-            .write_all(data)
-            .map_err(|_| "Cannot write export")
+        let result = verify_private(handle, &sid)
+            .and_then(|_| file.write_all(data).map_err(|_| "Cannot write export"))
             .and_then(|_| file.sync_all().map_err(|_| "Cannot sync export"));
         drop(file);
         if result.is_ok() && MoveFileW(temp_wide.as_ptr(), target_wide.as_ptr()) == 0 {

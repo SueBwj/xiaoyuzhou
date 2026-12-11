@@ -182,7 +182,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             client
                 .as_ref()
                 .expect("client initialized")
-                .request(op, query, body)
+                .request_json(op, query, body)
         };
         let result = if command == "episode" {
             episode::run(&remaining[1..], &mut send)
@@ -208,9 +208,17 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                     ("VALIDATION_ERROR", Some("export")) => {
                         "Valid flags: --input, --eid, --from, --to, --output, --file-format, --format, --help"
                     }
-                    ("NOT_LOGGED_IN" | "AUTH_EXPIRED" | "CREDENTIAL_UNAVAILABLE", _) => {
-                        "Run xyz-axi auth login to restore the session"
-                    }
+                    (
+                        "NOT_LOGGED_IN"
+                        | "AUTH_EXPIRED"
+                        | "REFRESH_FAILED"
+                        | "SESSION_CHANGED"
+                        | "CHALLENGE_REQUIRED"
+                        | "FORBIDDEN"
+                        | "CREDENTIAL_UNREADABLE"
+                        | "CREDENTIAL_SAVE_FAILED",
+                        _,
+                    ) => account_error_hint(code),
                     ("LOCAL_IO_ERROR", _) => {
                         "Check the input or output path and its permissions; choose a new output file"
                     }
@@ -555,7 +563,17 @@ fn current_guidance() -> Result<String, &'static str> {
         "<!-- xyz-axi:safety:start -->",
         "<!-- xyz-axi:safety:end -->",
     )?;
-    Ok(format!("{reads}\n{safety}\n"))
+    let additional = section(
+        text,
+        "<!-- xyz-axi:additional:start -->",
+        "<!-- xyz-axi:additional:end -->",
+    )?;
+    let (_, episode) = additional
+        .split_once("Run `xyz-axi episode --help`")
+        .ok_or("LOCAL_IO_ERROR")?;
+    Ok(format!(
+        "{reads}\nRun `xyz-axi episode --help`{episode}\n{safety}\n"
+    ))
 }
 
 fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
@@ -1423,7 +1441,7 @@ mod cli_tests {
         assert!(guidance.contains("Never pass credentials"));
         assert!(guidance.contains("xyz-axi queue list --help"));
         assert!(!guidance.contains("xyz-axi queue add --help"));
-        assert!(!guidance.contains("xyz-axi transcript --help"));
+        assert!(guidance.contains("xyz-axi transcript --help"));
         assert_eq!(auth.client_calls, 1);
     }
 
@@ -1615,14 +1633,21 @@ mod cli_tests {
         struct EpisodeAuth {
             dir: tempfile::TempDir,
             store: Store,
+            failure: u8,
         }
         impl AuthServices for EpisodeAuth {
             fn open_client(&mut self) -> Result<CliClient, &'static str> {
-                let send: CliTransport = Box::new(|op, query, _, _| {
+                let failure = self.failure;
+                let send: CliTransport = Box::new(move |op, query, _, _| {
+                    if failure == 1
+                        || (failure == 2 && matches!(op, network::Operation::EpisodeTranscriptGet))
+                    {
+                        return Ok(network::ApiResponse { status: 200, headers: Default::default(), body: br#"{"code":500.0,"data":{"eid":"ep-100","transcriptMediaId":"media-123"}}"#.to_vec() });
+                    }
                     if !matches!(op, network::Operation::EpisodeGet) || query != Some("ep-100") {
                         return Err("UNEXPECTED_REQUEST");
                     }
-                    Ok(network::ApiResponse { status: 200, headers: Default::default(), body: serde_json::to_vec(&json!({"data":{"eid":"ep-100","title":"测试单集","description":"<p>本期节目</p>"}})).unwrap() })
+                    Ok(network::ApiResponse { status: 200, headers: Default::default(), body: serde_json::to_vec(&json!({"data":{"eid":"ep-100","title":"测试单集","description":"<p>本期节目</p>","transcriptMediaId":"media-123"}})).unwrap() })
                 });
                 account::AccountClient::new(
                     self.dir.path(),
@@ -1656,7 +1681,11 @@ mod cli_tests {
             &serde_json::to_vec(&session).unwrap(),
         )
         .unwrap();
-        let mut auth = EpisodeAuth { dir, store };
+        let mut auth = EpisodeAuth {
+            dir,
+            store,
+            failure: 0,
+        };
         let (output, code) = run(
             &args(&["episode", "view", "ep-100", "--format", "json"]),
             false,
@@ -1668,6 +1697,24 @@ mod cli_tests {
         assert_eq!(value["description"], "本期节目");
         assert_eq!(value["description_characters"], 4);
         assert!(value.get("help").is_none());
+        auth.failure = 1;
+        for command in [
+            vec!["episode", "view", "ep-100"],
+            vec!["episode", "comments", "ep-100"],
+            vec!["transcript", "view", "--eid", "ep-100"],
+        ] {
+            let (output, code) = run(&args(&command), false, &mut auth);
+            assert_eq!(code, 1);
+            assert!(output.contains("REQUEST_FAILED"));
+        }
+        auth.failure = 2;
+        let (output, code) = run(
+            &args(&["transcript", "view", "--eid", "ep-100"]),
+            false,
+            &mut auth,
+        );
+        assert_eq!(code, 1);
+        assert!(output.contains("REQUEST_FAILED"));
     }
 
     #[test]

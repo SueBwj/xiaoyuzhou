@@ -1,6 +1,7 @@
-use crate::network::{ApiResponse, Operation};
+use crate::network::Operation;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use unicode_segmentation::UnicodeSegmentation;
 
 type Error = (&'static str, String, u8);
@@ -91,8 +92,7 @@ fn render_view(root: &Value, eid: &str, full: bool) -> Result<Value, Error> {
     let pub_date = clean_id(optional_string(data, "pubDate")?);
     let duration = match data.get("duration") {
         None | Some(Value::Null) => Value::Null,
-        Some(v) if v.as_u64().is_some() => v.clone(),
-        _ => return Err(shape()),
+        Some(v) => json!(crate::stats::non_negative_integer(v).ok_or_else(shape)?),
     };
     let mut result = json!({"eid":eid,"title":title,"pid":pid,"podcast_title":podcast_title,"duration_seconds":duration,"pub_date":pub_date,"has_transcript_media_id":media_id(data)?.is_some()});
     let mut truncated = false;
@@ -114,26 +114,35 @@ fn render_view(root: &Value, eid: &str, full: bool) -> Result<Value, Error> {
     }
     result["truncated"] = json!(truncated);
     if truncated {
-        result["help"] = json!(format!("Run xyz-axi episode view {eid} --full"));
+        result["help"] = json!([format!("Run xyz-axi episode view {eid} --full")]);
     }
     Ok(result)
 }
 
 struct Cursor {
     value: Value,
-    seen: Vec<Value>,
+    seen: Vec<String>,
 }
 fn valid_cursor(value: &Value) -> bool {
     matches!(value, Value::String(s) if !s.trim().is_empty())
         || matches!(value, Value::Object(m) if !m.is_empty())
 }
+fn cursor_digest(value: &Value) -> Result<String, Error> {
+    let bytes = serde_json::to_vec(value).map_err(|_| shape())?;
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)))
+}
 fn cursor_value(raw: &str) -> Result<Cursor, Error> {
-    if raw.len() > 4096 {
+    if raw.len() > 8192 {
         return Err(bad("Invalid --cursor"));
     }
-    let wrapped = raw.starts_with("c1.");
+    let wrapped = raw.starts_with("c1.") || raw.starts_with("c2.");
+    let old = raw.starts_with("c1.");
+    let encoded = raw
+        .strip_prefix("c1.")
+        .or_else(|| raw.strip_prefix("c2."))
+        .unwrap_or(raw);
     let bytes = URL_SAFE_NO_PAD
-        .decode(raw.strip_prefix("c1.").unwrap_or(raw))
+        .decode(encoded)
         .map_err(|_| bad("Invalid --cursor"))?;
     let decoded: Value = serde_json::from_slice(&bytes).map_err(|_| bad("Invalid --cursor"))?;
     if wrapped {
@@ -142,13 +151,27 @@ fn cursor_value(raw: &str) -> Result<Cursor, Error> {
             .filter(|v| valid_cursor(v))
             .ok_or_else(|| bad("Invalid --cursor"))?
             .clone();
-        let seen = decoded
+        let history = decoded
             .get("seen")
             .and_then(Value::as_array)
-            .filter(|v| v.len() <= 64 && v.iter().all(valid_cursor))
-            .ok_or_else(|| bad("Invalid --cursor"))?
-            .clone();
-        if seen.contains(&value) {
+            .filter(|v| v.len() <= 64)
+            .ok_or_else(|| bad("Invalid --cursor"))?;
+        let seen: Vec<String> = history
+            .iter()
+            .map(|v| {
+                if old && valid_cursor(v) {
+                    cursor_digest(v)
+                } else {
+                    v.as_str()
+                        .filter(|s| {
+                            s.len() == 43 && URL_SAFE_NO_PAD.decode(s).is_ok_and(|b| b.len() == 32)
+                        })
+                        .map(str::to_owned)
+                        .ok_or_else(|| bad("Invalid --cursor"))
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        if seen.contains(&cursor_digest(&value)?) {
             return Err(bad("Invalid --cursor"));
         }
         Ok(Cursor { value, seen })
@@ -178,18 +201,23 @@ fn cursor_token(value: Option<&Value>, input: Option<&Cursor>) -> Result<Option<
     };
     let mut seen = input.map(|c| c.seen.clone()).unwrap_or_default();
     if let Some(input) = input {
-        if input.value == normalized || seen.contains(&normalized) {
+        let current = cursor_digest(&input.value)?;
+        let upcoming = cursor_digest(&normalized)?;
+        if current == upcoming || seen.contains(&upcoming) {
             return Err(failure("CURSOR_ANOMALY", "Pagination cursor repeated"));
         }
-        seen.push(input.value.clone());
+        seen.push(current);
     }
     if seen.len() > 64 {
         return Err(failure("CURSOR_ANOMALY", "Pagination history too large"));
     }
+    if serde_json::to_vec(&normalized).map_err(|_| shape())?.len() > 3000 {
+        return Err(failure("CURSOR_ANOMALY", "Pagination cursor too large"));
+    }
     let bytes =
         serde_json::to_vec(&json!({"cursor":normalized,"seen":seen})).map_err(|_| shape())?;
-    let token = format!("c1.{}", URL_SAFE_NO_PAD.encode(bytes));
-    if token.len() > 4096 {
+    let token = format!("c2.{}", URL_SAFE_NO_PAD.encode(bytes));
+    if token.len() > 8192 {
         return Err(failure("CURSOR_ANOMALY", "Pagination cursor too large"));
     }
     Ok(Some(token))
@@ -210,8 +238,9 @@ fn comment_row(value: &Value, fields: &[&str]) -> Result<Value, Error> {
     let number = |name: &str| -> Result<Value, Error> {
         match value.get(name) {
             None | Some(Value::Null) => Ok(Value::Null),
-            Some(v) if v.as_u64().is_some() => Ok(v.clone()),
-            _ => Err(shape()),
+            Some(v) => Ok(json!(
+                crate::stats::non_negative_integer(v).ok_or_else(shape)?
+            )),
         }
     };
     let pinned = match value.get("pinned") {
@@ -227,28 +256,9 @@ fn comment_row(value: &Value, fields: &[&str]) -> Result<Value, Error> {
     Ok(Value::Object(row))
 }
 
-pub fn response_json(response: ApiResponse) -> Result<Value, Error> {
-    if let Some(code) = crate::network::blocked(&response) {
-        return Err(failure(code, "The service rejected the request"));
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(failure("REQUEST_FAILED", "The service request failed"));
-    }
-    let value: Value = serde_json::from_slice(&response.body).map_err(|_| shape())?;
-    if value.get("success").and_then(Value::as_bool) == Some(false)
-        || value
-            .get("code")
-            .and_then(Value::as_i64)
-            .is_some_and(|v| v != 0 && v != 200)
-    {
-        return Err(failure("REQUEST_FAILED", "The service request failed"));
-    }
-    Ok(value)
-}
-
 pub fn run<F>(args: &[&str], mut request: F) -> Result<Value, Error>
 where
-    F: FnMut(Operation, Option<&str>, Option<Vec<u8>>) -> Result<ApiResponse, &'static str>,
+    F: FnMut(Operation, Option<&str>, Option<Vec<u8>>) -> Result<Value, &'static str>,
 {
     if args == ["--help"] || args == ["-h"] {
         return Ok(
@@ -347,7 +357,7 @@ where
     if action == "view" {
         let response = request(Operation::EpisodeGet, Some(eid), None)
             .map_err(|code| failure(code, "Unable to fetch episode"))?;
-        return render_view(&response_json(response)?, eid, full);
+        return render_view(&response, eid, full);
     }
     let mut body = json!({"owner":{"id":eid,"type":"EPISODE"},"order":order.to_ascii_uppercase(),"limit":limit});
     if let Some(cursor) = &cursor {
@@ -359,7 +369,7 @@ where
         Some(serde_json::to_vec(&body).unwrap()),
     )
     .map_err(|code| failure(code, "Unable to fetch comments"))?;
-    let root = response_json(response)?;
+    let root = response;
     let outer = root.get("data").ok_or_else(shape)?;
     let (entries, raw_cursor) = if let Some(entries) = outer.as_array() {
         (entries, root.get("loadMoreKey"))
@@ -380,21 +390,26 @@ where
         comments.push(comment_row(item, &fields)?);
     }
     let total = root.get("totalCount").or_else(|| outer.get("totalCount"));
-    if total.is_some_and(|n| !n.is_null() && n.as_u64().is_none()) {
-        return Err(shape());
-    }
+    let total = match total {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::stats::non_negative_integer(v).ok_or_else(shape)?),
+    };
     let mut value = json!({"eid":eid,"order":order,"returned":comments.len(),"total_count":total,"truncated":entries.len()>limit,"has_more":next.is_some(),"next_cursor":next,"comments":comments});
     if comments.is_empty() {
-        value["message"] = json!(if cursor.is_some() || next.is_some() {
+        value["message"] = json!(if cursor.is_some()
+            || next.is_some()
+            || total.is_some_and(|n| n > 0)
+        {
             "No comments on this page"
         } else {
             "No comments found for this episode"
         });
     }
-    if next.is_some() {
-        value["help"] = json!(format!(
-            "Run xyz-axi episode comments {eid} --order {order} --cursor <next_cursor>"
-        ));
+    if let Some(next) = &next {
+        value["help"] = json!([format!(
+            "Run xyz-axi episode comments {eid} --order {order} --limit {limit} --fields {} --cursor {next}",
+            fields.join(",")
+        )]);
     }
     Ok(value)
 }
@@ -402,12 +417,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn response(body: Value) -> ApiResponse {
-        ApiResponse {
-            status: 200,
-            headers: Default::default(),
-            body: serde_json::to_vec(&body).unwrap(),
-        }
+    fn response(body: Value) -> Value {
+        body
     }
     #[test]
     fn approved_view_cleans_and_truncates_only_when_needed() {
@@ -437,6 +448,33 @@ mod tests {
         let result = run(&["view", "ep-100"], |_, _, _| Ok(response(emoji.clone()))).unwrap();
         assert_eq!(result["description_characters"], 1001);
         assert_eq!(result["description"], family.repeat(1000));
+        let markup = json!({"data":{"eid":"ep-100","description":"<script>if (a < b) { run(); }</script><p title=\"a > b\">Visible notes</p>","duration":12.0}});
+        let result = run(&["view", "ep-100"], |_, _, _| Ok(response(markup.clone()))).unwrap();
+        assert_eq!(result["description"], "Visible notes");
+        assert_eq!(result["description_characters"], 13);
+        assert_eq!(result["duration_seconds"], 12);
+    }
+    #[test]
+    fn approved_empty_first_comment_page_with_next_is_not_zero_total() {
+        let value = run(&["comments", "ep-comments-1"], |_, _, _| {
+            Ok(response(
+                json!({"data":{"data":[],"loadMoreKey":{"id":"c-2"}}}),
+            ))
+        })
+        .unwrap();
+        assert_eq!(value["message"], "No comments on this page");
+    }
+    #[test]
+    fn approved_empty_later_last_comment_page_is_not_zero_total() {
+        let cursor = cursor_token(Some(&json!({"id":"c-1"})), None)
+            .unwrap()
+            .unwrap();
+        let value = run(
+            &["comments", "ep-comments-1", "--cursor", &cursor],
+            |_, _, _| Ok(response(json!({"data":[]}))),
+        )
+        .unwrap();
+        assert_eq!(value["message"], "No comments on this page");
     }
     #[test]
     fn approved_comments_default_fields_empty_and_cursor_loop() {
@@ -488,5 +526,74 @@ mod tests {
         .unwrap();
         assert_eq!(empty["returned"], 0);
         assert_eq!(empty["message"], "No comments found for this episode");
+        let positive = run(&["comments", "ep-comments-1"], |_, _, _| {
+            Ok(response(json!({"data":{"data":[],"totalCount":12.0}})))
+        })
+        .unwrap();
+        assert_eq!(positive["total_count"], 12);
+        assert_eq!(positive["message"], "No comments on this page");
+        let first_empty = run(
+            &[
+                "comments",
+                "ep-comments-1",
+                "--limit",
+                "7",
+                "--fields",
+                "id,pinned",
+            ],
+            |_, _, _| {
+                Ok(response(
+                    json!({"data":{"data":[],"loadMoreKey":{"id":"c-2"}}}),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(first_empty["message"], "No comments on this page");
+        let next_command = first_empty["help"][0].as_str().unwrap();
+        assert!(next_command.contains("--limit 7 --fields id,pinned --cursor c2."));
+        let last_empty = run(
+            &[
+                "comments",
+                "ep-comments-1",
+                "--cursor",
+                first_empty["next_cursor"].as_str().unwrap(),
+            ],
+            |_, _, _| Ok(response(json!({"data":[]}))),
+        )
+        .unwrap();
+        assert_eq!(last_empty["message"], "No comments on this page");
+        let decimal = run(
+            &[
+                "comments",
+                "ep-comments-1",
+                "--fields",
+                "id,like_count,reply_count",
+            ],
+            |_, _, _| {
+                Ok(response(
+                    json!({"data":[{"id":"c-1","likeCount":12.0,"threadReplyCount":2.0}]}),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decimal["comments"][0],
+            json!({"id":"c-1","like_count":12,"reply_count":2})
+        );
+        let mut token = None;
+        for n in 0..20 {
+            let next = json!({"id":format!("c-{n}"),"sortKey":"x".repeat(500)});
+            token = cursor_token(
+                Some(&next),
+                token
+                    .as_deref()
+                    .map(cursor_value)
+                    .transpose()
+                    .unwrap()
+                    .as_ref(),
+            )
+            .unwrap();
+        }
+        assert!(token.unwrap().len() < 4096);
     }
 }

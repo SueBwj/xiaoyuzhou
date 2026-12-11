@@ -174,6 +174,12 @@ fn parse_options(action: &str, args: &[&str]) -> Result<Options, String> {
     Ok(opts)
 }
 
+#[cfg(windows)]
+fn read_input(path: &str) -> Result<Vec<u8>, &'static str> {
+    crate::snapshot_file::read(std::path::Path::new(path))
+}
+
+#[cfg(unix)]
 fn read_input(path: &str) -> Result<Vec<u8>, &'static str> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
@@ -182,12 +188,6 @@ fn read_input(path: &str) -> Result<Vec<u8>, &'static str> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|_| "Cannot open input file")?;
     let metadata = file.metadata().map_err(|_| "Cannot inspect input file")?;
@@ -312,7 +312,7 @@ fn process(action: &str, all: &[Segment], opts: &Options) -> Result<Value, &'sta
         } else {
             format!("--eid {}", opts.eid.as_deref().unwrap_or(""))
         };
-        result["help"] = json!(format!("Run xyz-axi transcript view {source} --full"));
+        result["help"] = json!([format!("Run xyz-axi transcript view {source} --full")]);
     }
     if let Some(path) = &opts.output {
         let file_format = opts.file_format.as_deref().unwrap_or("markdown");
@@ -359,7 +359,7 @@ where
         crate::network::Operation,
         Option<&str>,
         Option<Vec<u8>>,
-    ) -> Result<crate::network::ApiResponse, &'static str>,
+    ) -> Result<Value, &'static str>,
     D: FnMut(&str) -> Result<Vec<u8>, &'static str>,
 {
     use serde_json::json;
@@ -393,13 +393,14 @@ where
         });
     }
     let opts = parse_options(action, &args[1..]).map_err(validation)?;
+    let mut media_id_result = None;
     let bytes = if let Some(path) = &opts.input {
         read_input(path).map_err(|m| failure("LOCAL_IO_ERROR", m))?
     } else {
         let eid = opts.eid.as_deref().unwrap();
         let response = request(crate::network::Operation::EpisodeGet, Some(eid), None)
             .map_err(|code| failure(code, "Unable to fetch episode metadata"))?;
-        let episode = crate::episode::response_json(response)?;
+        let episode = response;
         let data = crate::episode::record(&episode, eid)?;
         let media_id = crate::episode::media_id(data)?.ok_or_else(|| {
             failure(
@@ -408,13 +409,14 @@ where
             )
         })?;
         let payload = serde_json::to_vec(&json!({"eid":eid,"mediaId":media_id})).unwrap();
+        media_id_result = Some(media_id);
         let response = request(
             crate::network::Operation::EpisodeTranscriptGet,
             None,
             Some(payload),
         )
         .map_err(|code| failure(code, "Unable to resolve transcript"))?;
-        let root = crate::episode::response_json(response)?;
+        let root = response;
         let outer = root
             .get("data")
             .ok_or_else(|| failure("INVALID_RESPONSE_SHAPE", "Invalid transcript response"))?;
@@ -465,14 +467,17 @@ where
             message,
         )
     })?;
-    process(action, &segments, &opts).map_err(|message| failure("LOCAL_IO_ERROR", message))
+    let mut result =
+        process(action, &segments, &opts).map_err(|message| failure("LOCAL_IO_ERROR", message))?;
+    if let Some(media_id) = media_id_result {
+        result["media_id"] = json!(media_id);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod command_tests {
     use super::*;
-    use crate::network::ApiResponse;
-    use reqwest::header::HeaderMap;
     use std::fs;
 
     fn fixture() -> tempfile::TempDir {
@@ -553,18 +558,41 @@ mod command_tests {
         .unwrap();
         assert_eq!(operations.len(), 2);
         assert_eq!(result["source"], "remote_transcript");
+        assert_eq!(result["media_id"], "media-123");
+        assert!(result.get("transcriptUrl").is_none());
         assert_eq!(
             result["segments"][0]["text"],
             "And so, my fellow Americans:"
         );
     }
 
-    fn response(body: Value) -> ApiResponse {
-        ApiResponse {
-            status: 200,
-            headers: HeaderMap::new(),
-            body: serde_json::to_vec(&body).unwrap(),
+    #[test]
+    fn approved_remote_search_and_export_retain_media_id() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("speech.md");
+        for args in [
+            vec!["search", "Americans", "--eid", "episode-123"],
+            vec![
+                "export",
+                "--eid",
+                "episode-123",
+                "--output",
+                output.to_str().unwrap(),
+            ],
+        ] {
+            let value = run(&args, |op, _, _| match op {
+                crate::network::Operation::EpisodeGet => Ok(json!({"data":{"eid":"episode-123","transcriptMediaId":"media-123"}})),
+                crate::network::Operation::EpisodeTranscriptGet => Ok(json!({"data":{"transcriptUrl":"https://cdn.example.org/speech.json?signature=private"}})),
+                _ => panic!("unexpected operation"),
+            }, |_| Ok(br#"[{"startMs":0,"text":"And so, my fellow Americans:"}]"#.to_vec())).unwrap();
+            assert_eq!(value["media_id"], "media-123");
+            assert!(!value.to_string().contains("signature=private"));
         }
+    }
+
+    fn response(body: Value) -> Value {
+        body
     }
 
     #[test]
