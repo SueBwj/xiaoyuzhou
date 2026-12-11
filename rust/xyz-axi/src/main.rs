@@ -1428,6 +1428,7 @@ mod cli_tests {
             revision: Arc<Mutex<u32>>,
             always_conflict: Arc<Mutex<bool>>,
             expire_operation: Option<network::Operation>,
+            repeated_401: bool,
             writes: Arc<Mutex<Vec<(Option<String>, Option<Vec<u8>>, reqwest::header::HeaderMap)>>>,
         }
         impl AuthServices for Fixture {
@@ -1446,6 +1447,7 @@ mod cli_tests {
                 let revision = self.revision.clone();
                 let always_conflict = self.always_conflict.clone();
                 let expire_operation = self.expire_operation;
+                let repeated_401 = self.repeated_401;
                 let writes = self.writes.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
                     if matches!(
@@ -1459,7 +1461,7 @@ mod cli_tests {
                         seen.push((query.map(str::to_owned), body.clone(), stable_headers));
                         if expire_operation.is_some_and(|target| {
                             std::mem::discriminant(&target) == std::mem::discriminant(&op)
-                        }) && seen.len() == 1
+                        }) && (seen.len() == 1 || repeated_401)
                         {
                             calls.lock().unwrap().push("expired".into());
                             return Ok(network::ApiResponse {
@@ -1577,6 +1579,7 @@ mod cli_tests {
             revision: Arc::new(Mutex::new(1)),
             always_conflict: Arc::new(Mutex::new(false)),
             expire_operation: None,
+            repeated_401: false,
             writes: Arc::new(Mutex::new(Vec::new())),
         };
         let reads_before = credential_reads.load(std::sync::atomic::Ordering::SeqCst);
@@ -1696,43 +1699,55 @@ mod cli_tests {
                 vec!["episode", "expired", "refresh", "update"],
             ),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
+            for repeated_401 in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                let store = Store(
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                );
+                coordination::commit(
+                    dir.path(),
+                    &store,
+                    0,
+                    false,
+                    &serde_json::to_vec(&session).unwrap(),
+                )
+                .unwrap();
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let writes = Arc::new(Mutex::new(Vec::new()));
+                let mut fixture = Fixture {
+                    dir,
+                    store,
+                    calls: calls.clone(),
+                    queued: Arc::new(Mutex::new(false)),
+                    revision: Arc::new(Mutex::new(2)),
+                    always_conflict: Arc::new(Mutex::new(false)),
+                    expire_operation: Some(operation),
+                    repeated_401,
+                    writes: writes.clone(),
+                };
+                let (output, code) = run(&args(&command), false, &mut fixture);
+                if repeated_401 {
+                    assert_eq!(code, 1, "{output}");
+                    assert!(output.contains("AUTH_EXPIRED"));
+                    assert_eq!(
+                        *calls.lock().unwrap(),
+                        [expected_calls[0], "expired", "refresh", "expired"]
+                    );
+                } else {
+                    assert_eq!(code, 0, "{output}");
+                    assert_eq!(*calls.lock().unwrap(), expected_calls);
+                }
+                let writes = writes.lock().unwrap();
+                assert_eq!(writes.len(), 2);
+                assert_eq!(writes[0], writes[1]);
             }
-            let store = Store(
-                Arc::new(Mutex::new(None)),
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            );
-            coordination::commit(
-                dir.path(),
-                &store,
-                0,
-                false,
-                &serde_json::to_vec(&session).unwrap(),
-            )
-            .unwrap();
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let writes = Arc::new(Mutex::new(Vec::new()));
-            let mut fixture = Fixture {
-                dir,
-                store,
-                calls: calls.clone(),
-                queued: Arc::new(Mutex::new(false)),
-                revision: Arc::new(Mutex::new(2)),
-                always_conflict: Arc::new(Mutex::new(false)),
-                expire_operation: Some(operation),
-                writes: writes.clone(),
-            };
-            let (output, code) = run(&args(&command), false, &mut fixture);
-            assert_eq!(code, 0, "{output}");
-            assert_eq!(*calls.lock().unwrap(), expected_calls);
-            let writes = writes.lock().unwrap();
-            assert_eq!(writes.len(), 2);
-            assert_eq!(writes[0], writes[1]);
         }
     }
 
