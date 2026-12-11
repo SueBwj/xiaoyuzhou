@@ -356,6 +356,7 @@ pub struct AccountClient<S, T> {
     directory: std::path::PathBuf,
     store: S,
     transport: T,
+    read_only: bool,
     state: std::sync::Mutex<ClientState>,
     refreshed_signal: std::sync::Condvar,
 }
@@ -374,6 +375,7 @@ where
             directory: directory.to_owned(),
             store,
             transport,
+            read_only: false,
             state: std::sync::Mutex::new(ClientState {
                 generation,
                 session,
@@ -383,6 +385,11 @@ where
             }),
             refreshed_signal: std::sync::Condvar::new(),
         })
+    }
+
+    pub fn without_remote_mutations(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     pub fn was_refreshed(&self) -> Result<bool, &'static str> {
@@ -514,6 +521,14 @@ where
         ) {
             return Err("INVALID_OPERATION");
         }
+        if self.read_only
+            && matches!(
+                operation,
+                Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
+            )
+        {
+            return Err("READ_ONLY_SESSION");
+        }
         // Validate the endpoint and query before constructing credential-bearing headers.
         operation.url(query).map_err(|_| "INVALID_OPERATION")?;
         let (generation, session) = {
@@ -554,6 +569,9 @@ where
                 Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
             ),
         )? {
+            if self.read_only {
+                self.terminal(Some("AUTH_EXPIRED"))?;
+            }
             let mut state = self.state.lock().map_err(|_| "CREDENTIAL_UNREADABLE")?;
             while state.refreshing && state.failure.is_none() {
                 state = self
@@ -685,6 +703,58 @@ mod tests {
             Ok(self.0.lock().unwrap().take().is_some())
         }
     }
+    #[test]
+    fn approved_session_reads_do_not_refresh_or_send_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Mutex::new(Vec::new());
+        let transport = |operation, _: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
+            calls.lock().unwrap().push(operation);
+            Ok(ApiResponse {
+                status: 401,
+                headers: HeaderMap::new(),
+                body: br#"{"code":401}"#.to_vec(),
+            })
+        };
+        let client = AccountClient::new(dir.path(), store, transport)
+            .unwrap()
+            .without_remote_mutations();
+        for operation in [Operation::PlaylistPatch, Operation::PlaybackProgressUpdate] {
+            assert_eq!(
+                client
+                    .request_write_path(operation, None, None)
+                    .err()
+                    .unwrap(),
+                "READ_ONLY_SESSION"
+            );
+        }
+        assert_eq!(
+            client
+                .request_json(Operation::EpisodeGet, Some("episode123"), None)
+                .unwrap_err(),
+            "AUTH_EXPIRED"
+        );
+        assert!(matches!(
+            calls.lock().unwrap().as_slice(),
+            [Operation::EpisodeGet]
+        ));
+        assert!(!client.was_refreshed().unwrap());
+    }
+
     #[test]
     fn shared_read_refreshes_once_and_preserves_response() {
         let dir = tempfile::tempdir().unwrap();
