@@ -246,7 +246,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
         if args == ["--help"] || args == ["-h"] {
             return (
                 render(
-                    &json!({"usage":"xyz-axi setup hooks [install|status|uninstall] [--scope user|project]", "description":"Manage opt-in session integrations"}),
+                    &json!({"usage":"xyz-axi setup hooks [status|uninstall] [--scope user|project]", "description":"Inspect or remove existing integrations; installation is not available"}),
                     format,
                 ),
                 0,
@@ -277,7 +277,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
                 );
                 return error(
                     message,
-                    "Valid flags: --scope user|project, --format toon|json, --help. Use xyz-axi setup hooks [install|status|uninstall]",
+                    "Use xyz-axi setup hooks status or uninstall with --scope user|project; installation is not available",
                     format,
                     "VALIDATION_ERROR",
                     2,
@@ -297,9 +297,13 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .ok_or("HOME_UNAVAILABLE")?;
             let project = std::env::current_dir().map_err(|_| "CONFIG_READ_FAILED")?;
-            let exe = std::env::current_exe().map_err(|_| "EXECUTABLE_UNAVAILABLE")?;
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let executable = hooks::executable_path(&exe, &path)?;
+            let executable = if matches!(action, hooks::Action::Uninstall) {
+                String::new()
+            } else {
+                let exe = std::env::current_exe().map_err(|_| "EXECUTABLE_UNAVAILABLE")?;
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                hooks::executable_path(&exe, &path)?
+            };
             let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from);
@@ -332,7 +336,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             }
             Err(failure) => (
                 render(
-                    &json!({"code":failure.code, "error":"Session integration could not be updated", "affected":failure.affected, "help":"Inspect affected client configurations, then run xyz-axi setup hooks status and install or uninstall to repair them"}),
+                    &json!({"code":failure.code, "error":"Session integration could not be updated", "affected":failure.affected, "help":format!("Inspect the affected client configurations, then use xyz-axi setup hooks status --scope {scope} or uninstall --scope {scope}")}),
                     format,
                 ),
                 1,

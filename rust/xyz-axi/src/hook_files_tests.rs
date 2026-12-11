@@ -44,7 +44,7 @@ fn scratch_configs_install_repair_and_uninstall_idempotently() {
             .contains("/second/xyz-axi")
     );
     assert_eq!(
-        hook_files::execute(Action::Uninstall, &paths, "/second/xyz-axi").unwrap()["changed"],
+        hook_files::execute(Action::Uninstall, &paths, "invalid\0executable").unwrap()["changed"],
         true
     );
     assert!(!paths[3].exists());

@@ -115,7 +115,11 @@ pub fn execute(
     paths: &[std::path::PathBuf; 4],
     executable: &str,
 ) -> Result<Value, HookFailure> {
-    let command = hooks::shell_command(executable)?;
+    let command = if matches!(action, Action::Uninstall) {
+        String::new()
+    } else {
+        hooks::shell_command(executable)?
+    };
     let mut edits: Vec<Edit> = Vec::new();
     let mut states = Vec::new();
     let mut drift = Vec::new();
@@ -127,7 +131,11 @@ pub fn execute(
         };
         let (_, installed) = hooks::edit_json(&value, Action::Status, &command)?;
         states.push(installed);
-        let (_, would_change) = hooks::edit_json(&value, Action::Install, &command)?;
+        let would_change = if matches!(action, Action::Uninstall) {
+            false
+        } else {
+            hooks::edit_json(&value, Action::Install, &command)?.1
+        };
         drift.push(installed && would_change);
         if !matches!(action, Action::Status) {
             let (updated, changed) = hooks::edit_json(&value, action, &command)?;
@@ -160,7 +168,11 @@ pub fn execute(
         });
     }
     let existing = read(&paths[3])?;
-    let desired = hooks::plugin(executable)?;
+    let desired = if matches!(action, Action::Uninstall) {
+        String::new()
+    } else {
+        hooks::plugin(executable)?
+    };
     if existing
         .as_ref()
         .is_some_and(|value| !value.starts_with(MARKER))
