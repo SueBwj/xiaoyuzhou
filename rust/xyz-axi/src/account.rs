@@ -523,15 +523,22 @@ where
             }
             (state.generation, state.session.clone())
         };
+        let initial = parse_session(&session)?;
+        let mut headers = qr_live::app_headers(
+            field(&initial, "deviceId")?,
+            field(&initial, "accessToken")?,
+        )?;
+        if matches!(operation, Operation::PlaylistPatch) {
+            headers.insert("x-jike-device-name", HeaderValue::from_static("xyz-axi"));
+        }
         let send = |session: &[u8]| {
             let session = parse_session(session)?;
-            let mut headers = qr_live::app_headers(
-                field(&session, "deviceId")?,
-                field(&session, "accessToken")?,
-            )?;
-            if matches!(operation, Operation::PlaylistPatch) {
-                headers.insert("x-jike-device-name", HeaderValue::from_static("xyz-axi"));
-            }
+            let mut headers = headers.clone();
+            headers.insert(
+                "x-jike-access-token",
+                HeaderValue::from_str(field(&session, "accessToken")?)
+                    .map_err(|_| "CREDENTIAL_UNREADABLE")?,
+            );
             (self.transport)(operation, query, headers, body.clone())
         };
         let result = send(&session);

@@ -1427,6 +1427,8 @@ mod cli_tests {
             queued: Arc<Mutex<bool>>,
             revision: Arc<Mutex<u32>>,
             always_conflict: Arc<Mutex<bool>>,
+            expire_operation: Option<network::Operation>,
+            writes: Arc<Mutex<Vec<(Option<String>, Option<Vec<u8>>, reqwest::header::HeaderMap)>>>,
         }
         impl AuthServices for Fixture {
             fn login(&mut self, _: bool) -> Result<(), &'static str> {
@@ -1443,8 +1445,35 @@ mod cli_tests {
                 let queued = self.queued.clone();
                 let revision = self.revision.clone();
                 let always_conflict = self.always_conflict.clone();
+                let expire_operation = self.expire_operation;
+                let writes = self.writes.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
+                    if matches!(
+                        op,
+                        network::Operation::PlaylistPatch
+                            | network::Operation::PlaybackProgressUpdate
+                    ) {
+                        let mut seen = writes.lock().unwrap();
+                        let mut stable_headers = headers.clone();
+                        stable_headers.remove("x-jike-access-token");
+                        seen.push((query.map(str::to_owned), body.clone(), stable_headers));
+                        if expire_operation.is_some_and(|target| {
+                            std::mem::discriminant(&target) == std::mem::discriminant(&op)
+                        }) && seen.len() == 1
+                        {
+                            calls.lock().unwrap().push("expired".into());
+                            return Ok(network::ApiResponse {
+                                status: 401,
+                                headers: Default::default(),
+                                body: br#"{"code":401}"#.to_vec(),
+                            });
+                        }
+                    }
                     let value = match op {
+                        network::Operation::RefreshToken => {
+                            calls.lock().unwrap().push("refresh".into());
+                            json!({"x-jike-access-token":"fixture-new-access","x-jike-refresh-token":"fixture-new-refresh"})
+                        }
                         network::Operation::PlaylistPull => {
                             calls.lock().unwrap().push("pull".into());
                             let list = if *queued.lock().unwrap() {
@@ -1547,6 +1576,8 @@ mod cli_tests {
             queued: Arc::new(Mutex::new(false)),
             revision: Arc::new(Mutex::new(1)),
             always_conflict: Arc::new(Mutex::new(false)),
+            expire_operation: None,
+            writes: Arc::new(Mutex::new(Vec::new())),
         };
         let reads_before = credential_reads.load(std::sync::atomic::Ordering::SeqCst);
         for command in [
@@ -1645,6 +1676,64 @@ mod cli_tests {
             *calls.lock().unwrap(),
             ["pull", "conflict", "pull", "conflict", "pull", "conflict"]
         );
+        for (operation, command, expected_calls) in [
+            (
+                network::Operation::PlaylistPatch,
+                vec!["queue", "add", "episode123", "--format", "json"],
+                vec!["pull", "expired", "refresh", "add", "pull"],
+            ),
+            (
+                network::Operation::PlaybackProgressUpdate,
+                vec![
+                    "progress",
+                    "set",
+                    "episode123",
+                    "--seconds",
+                    "120",
+                    "--format",
+                    "json",
+                ],
+                vec!["episode", "expired", "refresh", "update"],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let store = Store(
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            coordination::commit(
+                dir.path(),
+                &store,
+                0,
+                false,
+                &serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let mut fixture = Fixture {
+                dir,
+                store,
+                calls: calls.clone(),
+                queued: Arc::new(Mutex::new(false)),
+                revision: Arc::new(Mutex::new(2)),
+                always_conflict: Arc::new(Mutex::new(false)),
+                expire_operation: Some(operation),
+                writes: writes.clone(),
+            };
+            let (output, code) = run(&args(&command), false, &mut fixture);
+            assert_eq!(code, 0, "{output}");
+            assert_eq!(*calls.lock().unwrap(), expected_calls);
+            let writes = writes.lock().unwrap();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0], writes[1]);
+        }
     }
 
     #[cfg(unix)]
