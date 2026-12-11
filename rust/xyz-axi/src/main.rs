@@ -1426,6 +1426,7 @@ mod cli_tests {
             calls: Arc<Mutex<Vec<String>>>,
             queued: Arc<Mutex<bool>>,
             revision: Arc<Mutex<u32>>,
+            always_conflict: Arc<Mutex<bool>>,
         }
         impl AuthServices for Fixture {
             fn login(&mut self, _: bool) -> Result<(), &'static str> {
@@ -1441,6 +1442,7 @@ mod cli_tests {
                 let calls = self.calls.clone();
                 let queued = self.queued.clone();
                 let revision = self.revision.clone();
+                let always_conflict = self.always_conflict.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
                     let value = match op {
                         network::Operation::PlaylistPull => {
@@ -1460,9 +1462,9 @@ mod cli_tests {
                                 serde_json::from_slice(body.as_ref().unwrap()).unwrap();
                             let mut revision = revision.lock().unwrap();
                             assert_eq!(patch["base"], format!("rev-{}", *revision));
-                            if *revision == 1 {
+                            if *revision == 1 || *always_conflict.lock().unwrap() {
                                 calls.lock().unwrap().push("conflict".into());
-                                *revision = 2;
+                                *revision += 1;
                                 return Ok(network::ApiResponse {
                                     status: 409,
                                     headers: Default::default(),
@@ -1544,6 +1546,7 @@ mod cli_tests {
             calls: calls.clone(),
             queued: Arc::new(Mutex::new(false)),
             revision: Arc::new(Mutex::new(1)),
+            always_conflict: Arc::new(Mutex::new(false)),
         };
         let reads_before = credential_reads.load(std::sync::atomic::Ordering::SeqCst);
         for command in [
@@ -1628,6 +1631,19 @@ mod cli_tests {
                 "pull", "episode", "update", "pull", "conflict", "pull", "add", "pull", "pull",
                 "remove", "pull", "episode", "update"
             ]
+        );
+        calls.lock().unwrap().clear();
+        *fixture.always_conflict.lock().unwrap() = true;
+        let (output, code) = run(
+            &args(&["queue", "add", "episode123", "--format", "json"]),
+            false,
+            &mut fixture,
+        );
+        assert_eq!(code, 1, "{output}");
+        assert!(output.contains("PLAYLIST_CONFLICT"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["pull", "conflict", "pull", "conflict", "pull", "conflict"]
         );
     }
 
