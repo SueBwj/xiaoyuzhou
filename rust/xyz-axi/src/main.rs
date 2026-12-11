@@ -1421,6 +1421,7 @@ mod cli_tests {
             store: Store,
             calls: Arc<Mutex<Vec<String>>>,
             queued: Arc<Mutex<bool>>,
+            revision: Arc<Mutex<u32>>,
         }
         impl AuthServices for Fixture {
             fn login(&mut self, _: bool) -> Result<(), &'static str> {
@@ -1435,6 +1436,7 @@ mod cli_tests {
             fn open_client(&mut self) -> Result<CliClient, &'static str> {
                 let calls = self.calls.clone();
                 let queued = self.queued.clone();
+                let revision = self.revision.clone();
                 let send: CliTransport = Box::new(move |op, query, headers, body| {
                     let value = match op {
                         network::Operation::PlaylistPull => {
@@ -1444,14 +1446,25 @@ mod cli_tests {
                             } else {
                                 vec![]
                             };
-                            json!({"data":{"list":list,"sha":"rev-1"}})
+                            let sha = format!("rev-{}", *revision.lock().unwrap());
+                            json!({"data":{"list":list,"sha":sha}})
                         }
                         network::Operation::PlaylistPatch => {
                             assert_eq!(headers["x-jike-device-name"], "xyz-axi");
                             assert_eq!(query, None);
                             let patch: Value =
                                 serde_json::from_slice(body.as_ref().unwrap()).unwrap();
-                            assert_eq!(patch["base"], "rev-1");
+                            let mut revision = revision.lock().unwrap();
+                            assert_eq!(patch["base"], format!("rev-{}", *revision));
+                            if *revision == 1 {
+                                calls.lock().unwrap().push("conflict".into());
+                                *revision = 2;
+                                return Ok(network::ApiResponse {
+                                    status: 409,
+                                    headers: Default::default(),
+                                    body: Vec::new(),
+                                });
+                            }
                             let mut current = queued.lock().unwrap();
                             if *current {
                                 assert_eq!(
@@ -1467,7 +1480,8 @@ mod cli_tests {
                                 calls.lock().unwrap().push("add".into());
                             }
                             *current = !*current;
-                            json!({"data":{"kind":"ACK","id":patch["id"],"sha":"rev-2"}})
+                            *revision += 1;
+                            json!({"data":{"kind":"ACK","id":patch["id"],"sha":format!("rev-{}", *revision)}})
                         }
                         network::Operation::EpisodeGet => {
                             assert_eq!(query, Some("episode123"));
@@ -1521,6 +1535,7 @@ mod cli_tests {
             store,
             calls: calls.clone(),
             queued: Arc::new(Mutex::new(false)),
+            revision: Arc::new(Mutex::new(1)),
         };
         let (output, code) = run(
             &args(&["queue", "remove", "episode123", "--format", "json"]),
@@ -1557,10 +1572,16 @@ mod cli_tests {
                 &mut fixture,
             );
             assert_eq!(code, 0, "{output}");
+            let result: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(&output).unwrap()["status"],
+                result["status"],
                 if action == "add" { "added" } else { "removed" }
             );
+            assert_eq!(
+                result["sha"],
+                if action == "add" { "rev-3" } else { "rev-4" }
+            );
+            assert_eq!(result["attempts"], if action == "add" { 2 } else { 1 });
         }
         let (output, code) = run(
             &args(&[
@@ -1583,8 +1604,8 @@ mod cli_tests {
         assert_eq!(
             *calls.lock().unwrap(),
             [
-                "pull", "episode", "update", "pull", "add", "pull", "pull", "remove", "pull",
-                "episode", "update"
+                "pull", "episode", "update", "pull", "conflict", "pull", "add", "pull", "pull",
+                "remove", "pull", "episode", "update"
             ]
         );
     }
