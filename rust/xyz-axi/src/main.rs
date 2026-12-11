@@ -1463,6 +1463,22 @@ mod cli_tests {
                         let mut stable_headers = headers.clone();
                         stable_headers.remove("x-jike-access-token");
                         seen.push((query.map(str::to_owned), body.clone(), stable_headers));
+                        if failure_mode == Some("challenge") {
+                            calls.lock().unwrap().push("challenge".into());
+                            return Ok(network::ApiResponse {
+                                status: 409,
+                                headers: Default::default(),
+                                body: br#"{"code":1003.0}"#.to_vec(),
+                            });
+                        }
+                        if failure_mode == Some("service-failure") {
+                            calls.lock().unwrap().push("service-failure".into());
+                            return Ok(network::ApiResponse {
+                                status: 500,
+                                headers: Default::default(),
+                                body: br#"{"data":{}}"#.to_vec(),
+                            });
+                        }
                         if failure_mode == Some("changed-login") && seen.len() == 1 {
                             let replacement = json!({"accessToken":"other-access","refreshToken":"other-refresh","deviceId":"other-device"});
                             coordination::commit(
@@ -1800,9 +1816,13 @@ mod cli_tests {
             "timeout",
             "readback",
             "changed-login",
+            "challenge",
+            "service-failure",
         ] {
             for progress in [false, true] {
-                if progress && mode == "readback" {
+                if (progress && matches!(mode, "readback" | "challenge"))
+                    || (!progress && mode == "service-failure")
+                {
                     continue;
                 }
                 let dir = tempfile::tempdir().unwrap();
@@ -1855,11 +1875,15 @@ mod cli_tests {
                 assert_eq!(code, 1, "{mode}: {output}");
                 if mode == "changed-login" {
                     assert!(output.contains("SESSION_CHANGED"), "{output}");
+                } else if mode == "challenge" {
+                    assert!(output.contains("CHALLENGE_REQUIRED"), "{output}");
+                } else if mode == "service-failure" {
+                    assert!(output.contains("REQUEST_FAILED"), "{output}");
                 }
                 let expected = if mode == "readback" {
                     vec!["pull", "add", "pull"]
-                } else if mode == "changed-login" {
-                    vec![if progress { "episode" } else { "pull" }, "changed-login"]
+                } else if matches!(mode, "changed-login" | "challenge" | "service-failure") {
+                    vec![if progress { "episode" } else { "pull" }, mode]
                 } else if progress {
                     vec!["episode", "failed-write"]
                 } else {
