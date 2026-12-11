@@ -278,9 +278,20 @@ fn download_transcript(
     client: &reqwest::blocking::Client,
     url: Url,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut response = client.get(url).send().map_err(|_| "download failed")?;
+    let mut response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "Xiaoyuzhou/2.99.1(android 28)")
+        .send()
+        .map_err(|error| {
+            if error.is_timeout() {
+                "download timed out"
+            } else {
+                "download connection failed"
+            }
+        })?;
     if !response.status().is_success() {
-        return Err("download failed");
+        return Err("download HTTP error");
     }
     if response.content_length().is_some_and(|n| n > LIMIT as u64) {
         return Err("payload too large");
@@ -457,6 +468,8 @@ mod tests {
             .is_err()
         );
         let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.contains("accept: application/json\r\n"));
+        assert!(request.contains("user-agent: xiaoyuzhou/2.99.1(android 28)\r\n"));
         assert!(!request.contains("cookie:"));
         assert!(!request.contains("authorization:"));
         assert!(!request.contains("x-jike-"));

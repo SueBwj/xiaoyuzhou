@@ -452,11 +452,19 @@ where
         crate::network::cdn_url(url)
             .map_err(|_| failure("DISALLOWED_REQUEST", "Transcript URL is not allowed"))?;
         download(url).map_err(|error| {
-            if error == "payload too large" {
-                failure("TRANSCRIPT_TOO_LARGE", "Remote transcript exceeds 10 MiB")
-            } else {
-                failure("TRANSPORT_FAILURE", "Unable to download transcript")
-            }
+            let message = match error {
+                "payload too large" => {
+                    return failure("TRANSCRIPT_TOO_LARGE", "Remote transcript exceeds 10 MiB");
+                }
+                "DNS lookup failed" => "Unable to resolve the transcript host",
+                "non-public address" => "Transcript host resolved to a non-public address",
+                "download timed out" => "Transcript download timed out",
+                "download connection failed" => "Unable to connect to the transcript server",
+                "download HTTP error" => "Transcript server returned an unsuccessful HTTP response",
+                "response failed" => "Unable to read the transcript response",
+                _ => "Unable to download transcript",
+            };
+            failure("TRANSPORT_FAILURE", message)
         })?
     };
     let segments = parse_segments(&bytes).map_err(|message| {
