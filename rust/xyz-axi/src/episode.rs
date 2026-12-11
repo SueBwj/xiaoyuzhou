@@ -385,7 +385,11 @@ where
     }
     let mut value = json!({"eid":eid,"order":order,"returned":comments.len(),"total_count":total,"truncated":entries.len()>limit,"has_more":next.is_some(),"next_cursor":next,"comments":comments});
     if comments.is_empty() {
-        value["message"] = json!("No comments found for this episode");
+        value["message"] = json!(if cursor.is_some() || next.is_some() {
+            "No comments on this page"
+        } else {
+            "No comments found for this episode"
+        });
     }
     if next.is_some() {
         value["help"] = json!(format!(
@@ -470,6 +474,7 @@ mod tests {
             |_, _, _| Ok(response(next_page.clone())),
         )
         .unwrap();
+        assert_eq!(second["message"], "No comments on this page");
         let second_cursor = second["next_cursor"].as_str().unwrap();
         let looped = run(
             &["comments", "ep-comments-1", "--cursor", second_cursor],
