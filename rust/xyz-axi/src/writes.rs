@@ -7,6 +7,7 @@ pub struct Response {
     pub body: Value,
 }
 
+// Normal responses have passed shared account validation; only queue patch 409 reaches the domain unchecked.
 pub trait Transport {
     fn request(
         &mut self,
@@ -33,34 +34,6 @@ where
             .transpose()?;
         (self.0)(operation, query, body)
     }
-}
-
-fn classify(response: &Response) -> Result<(), &'static str> {
-    if let Some(reason) = crate::network::blocked_with_body(response.status, &response.body) {
-        return Err(reason);
-    }
-    if response.status == 401 || response.body.get("code").and_then(Value::as_f64) == Some(401.0) {
-        return Err("AUTH_EXPIRED");
-    }
-    Ok(())
-}
-
-fn checked(response: Response) -> Result<Value, &'static str> {
-    classify(&response)?;
-    if !response.body.is_object() {
-        return Err("INVALID_RESPONSE");
-    }
-    if !(200..300).contains(&response.status)
-        || response.body.get("success").and_then(Value::as_bool) == Some(false)
-        || response
-            .body
-            .get("code")
-            .and_then(Value::as_f64)
-            .is_some_and(|n| n != 0.0 && n != 200.0)
-    {
-        return Err("REQUEST_FAILED");
-    }
-    Ok(response.body)
 }
 
 fn valid_eid(eid: &str) -> bool {
@@ -95,7 +68,9 @@ fn pull<T: Transport>(transport: &mut T) -> Result<Queue, &'static str> {
         let payload = cursor
             .as_ref()
             .map_or_else(|| json!({}), |c| json!({"loadMoreKey": c}));
-        let root = checked(transport.request(Operation::PlaylistPull, None, Some(payload))?)?;
+        let root = transport
+            .request(Operation::PlaylistPull, None, Some(payload))?
+            .body;
         let data = root
             .get("data")
             .and_then(Value::as_object)
@@ -181,7 +156,6 @@ pub fn queue<T: Transport>(
             None,
             Some(json!({"id":id,"base":current.sha,"ops":ops})),
         )?;
-        classify(&response)?;
         if response.status == 409 {
             let kind = response
                 .body
@@ -212,7 +186,7 @@ pub fn queue<T: Transport>(
             }
             return Err("MUTATION_UNCONFIRMED");
         }
-        let root = checked(response)?;
+        let root = response.body;
         let data = root
             .get("data")
             .and_then(Value::as_object)
@@ -251,7 +225,9 @@ pub fn progress<T: Transport>(
     {
         return Err("VALIDATION_ERROR");
     }
-    let root = checked(transport.request(Operation::EpisodeGet, Some(eid), None)?)?;
+    let root = transport
+        .request(Operation::EpisodeGet, Some(eid), None)?
+        .body;
     let data = root
         .get("data")
         .and_then(Value::as_object)
@@ -290,11 +266,11 @@ pub fn progress<T: Transport>(
         }
         _ => return Err("INVALID_RESPONSE"),
     };
-    checked(transport.request(
+    transport.request(
         Operation::PlaybackProgressUpdate,
         None,
         Some(json!({"data":[{"pid":pid,"eid":eid,"progress":seconds,"playedAt":played_at}]})),
-    )?)?;
+    )?;
     Ok(
         json!({"action":"set","eid":eid,"status":"updated","progress_seconds":seconds,"played_at":played_at,"duration_seconds":duration}),
     )

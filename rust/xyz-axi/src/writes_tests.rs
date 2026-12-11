@@ -4,11 +4,17 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 
 struct Fixture {
-    replies: VecDeque<(u16, Value)>,
+    replies: VecDeque<Result<(u16, Value), &'static str>>,
     calls: Vec<(Operation, Option<String>, Option<Value>)>,
 }
 impl Fixture {
     fn new(replies: Vec<(u16, Value)>) -> Self {
+        Self {
+            replies: replies.into_iter().map(Ok).collect(),
+            calls: Vec::new(),
+        }
+    }
+    fn with_errors(replies: Vec<Result<(u16, Value), &'static str>>) -> Self {
         Self {
             replies: replies.into(),
             calls: Vec::new(),
@@ -22,7 +28,10 @@ impl Transport for Fixture {
         query: Option<&str>,
         body: Option<Value>,
     ) -> Result<Response, &'static str> {
-        let mut reply = self.replies.pop_front().expect("unexpected request");
+        let reply = self.replies.pop_front().expect("unexpected request");
+        self.calls
+            .push((operation, query.map(str::to_owned), body.clone()));
+        let mut reply = reply?;
         if reply
             .1
             .pointer("/data/kind")
@@ -33,7 +42,9 @@ impl Transport for Fixture {
         {
             reply.1["data"]["id"] = body.as_ref().unwrap()["id"].clone();
         }
-        self.calls.push((operation, query.map(str::to_owned), body));
+        if !(matches!(operation, Operation::PlaylistPatch) && reply.0 == 409) {
+            reply.1 = crate::account_reads::checked_response(reply.0, Ok(reply.1))?;
+        }
         Ok(Response {
             status: reply.0,
             body: reply.1,
@@ -158,15 +169,15 @@ fn progress_validates_and_sends_episode_pid_and_local_timestamp() {
 
 #[test]
 fn domain_does_not_retry_terminal_auth_errors() {
-    let mut queue = Fixture::new(vec![page(json!([]), "one"), (401, json!({}))]);
+    let mut queue = Fixture::with_errors(vec![Ok(page(json!([]), "one")), Err("AUTH_EXPIRED")]);
     assert_eq!(
         writes::queue(&mut queue, "add", "episode-1").unwrap_err(),
         "AUTH_EXPIRED"
     );
     assert_eq!(queue.calls.len(), 2);
-    let mut progress = Fixture::new(vec![
-        (200, json!({"data":{"eid":"episode-1","pid":"podcast-1"}})),
-        (401, json!({})),
+    let mut progress = Fixture::with_errors(vec![
+        Ok((200, json!({"data":{"eid":"episode-1","pid":"podcast-1"}}))),
+        Err("AUTH_EXPIRED"),
     ]);
     assert_eq!(
         writes::progress(&mut progress, "episode-1", 1, "2026-12-10T02:30:00-08:00").unwrap_err(),
@@ -211,7 +222,8 @@ fn queue_rejects_cursor_loops_and_unmatched_acknowledgements() {
 
 #[test]
 fn service_errors_precede_conflict_retries_and_success() {
-    let mut challenged = Fixture::new(vec![page(json!([]), "one"), (409, json!({"code":1003.0}))]);
+    let mut challenged =
+        Fixture::with_errors(vec![Ok(page(json!([]), "one")), Err("CHALLENGE_REQUIRED")]);
     assert_eq!(
         writes::queue(&mut challenged, "add", "episode-1").unwrap_err(),
         "CHALLENGE_REQUIRED"
