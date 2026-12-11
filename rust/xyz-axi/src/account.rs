@@ -502,31 +502,28 @@ where
         query: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<(ApiResponse, Result<Value, &'static str>), &'static str> {
-        if !matches!(
-            operation,
+        let is_write = match operation {
             Operation::ProfileGet
-                | Operation::HistoryList
-                | Operation::PlaybackProgressList
-                | Operation::UserStatsGet
-                | Operation::PlaylistPull
-                | Operation::PlaylistPatch
-                | Operation::EpisodeGet
-                | Operation::PlaybackProgressUpdate
-                | Operation::InboxList
-                | Operation::TopListGet
-                | Operation::EditorPickList
-                | Operation::DiscoveryFeedList
-                | Operation::CommentPrimaryList
-                | Operation::EpisodeTranscriptGet
-        ) {
-            return Err("INVALID_OPERATION");
-        }
-        if self.read_only
-            && matches!(
-                operation,
-                Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
-            )
-        {
+            | Operation::HistoryList
+            | Operation::PlaybackProgressList
+            | Operation::UserStatsGet
+            | Operation::PlaylistPull
+            | Operation::EpisodeGet
+            | Operation::InboxList
+            | Operation::TopListGet
+            | Operation::EditorPickList
+            | Operation::DiscoveryFeedList
+            | Operation::CommentPrimaryList
+            | Operation::EpisodeTranscriptGet => false,
+            Operation::PlaylistPatch | Operation::PlaybackProgressUpdate => true,
+            Operation::QrCreate
+            | Operation::QrPoll
+            | Operation::WebGetMe
+            | Operation::RefreshToken => {
+                return Err("INVALID_OPERATION");
+            }
+        };
+        if self.read_only && is_write {
             return Err("READ_ONLY_SESSION");
         }
         // Validate the endpoint and query before constructing credential-bearing headers.
@@ -561,14 +558,7 @@ where
         let mut response = result?;
         let mut parsed = interpret_response_body(&response.body);
         self.terminal(terminal_reason(response.status, &parsed))?;
-        if expired(
-            response.status,
-            &parsed,
-            matches!(
-                operation,
-                Operation::PlaylistPatch | Operation::PlaybackProgressUpdate
-            ),
-        )? {
+        if expired(response.status, &parsed, is_write)? {
             if self.read_only {
                 self.terminal(Some("AUTH_EXPIRED"))?;
             }

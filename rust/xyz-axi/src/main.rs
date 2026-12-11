@@ -2152,9 +2152,9 @@ mod cli_tests {
                 let fail_profile = self.fail_profile;
                 let total_case = self.total_case;
                 let transport: CliTransport = Box::new(move |operation, query, _, _| {
+                    calls.lock().unwrap().push(format!("{operation:?}"));
                     let body = match operation {
                         network::Operation::ProfileGet => {
-                            calls.lock().unwrap().push("profile".into());
                             if fail_profile {
                                 return Err("NETWORK_ERROR");
                             }
@@ -2169,7 +2169,6 @@ mod cli_tests {
                         }
                         network::Operation::UserStatsGet => {
                             assert_eq!(query, Some("user-a"));
-                            calls.lock().unwrap().push("stats".into());
                             match total_case {
                                 1 => json!({"data":{}}),
                                 2 => json!({"data":{"totalPlayedSeconds":null}}),
@@ -2222,10 +2221,16 @@ mod cli_tests {
         let (home_output, home_status) = home_with_read_only(Format::Json, &mut auth, true);
         assert_eq!(home_status, 0, "{home_output}");
         let home_value: Value = serde_json::from_str(&home_output).unwrap();
+        for required in ["PlaylistPull", "HistoryList"] {
+            assert!(calls.lock().unwrap().iter().any(|call| call == required));
+        }
         assert_eq!(home_value["authenticated"], true);
         assert_eq!(home_value["queue_count"], 0);
         assert_eq!(home_value["total_played_seconds"], 0);
         assert_eq!(home_value["guidance"], current_guidance().unwrap());
+        for forbidden in ["RefreshToken", "PlaylistPatch", "PlaybackProgressUpdate"] {
+            assert!(!calls.lock().unwrap().iter().any(|call| call == forbidden));
+        }
         calls.lock().unwrap().clear();
         let (output, status) = run(&args(&["stats", "--format", "json"]), false, &mut auth);
         assert_eq!(status, 0);
@@ -2242,7 +2247,7 @@ mod cli_tests {
         );
         assert_eq!(
             *calls.lock().unwrap(),
-            ["profile", "stats", "profile", "stats"]
+            ["ProfileGet", "UserStatsGet", "ProfileGet", "UserStatsGet"]
         );
         auth.fail_profile = true;
         let (output, status) = run(&args(&["--format", "json"]), false, &mut auth);
@@ -2261,8 +2266,12 @@ mod cli_tests {
             assert_eq!(home["degraded"], true);
             assert_eq!(home["total_played_seconds"], Value::Null);
         }
+        calls.lock().unwrap().clear();
         auth.total_case = 3;
         let (output, status) = home_with_read_only(Format::Json, &mut auth, true);
+        for forbidden in ["RefreshToken", "PlaylistPatch", "PlaybackProgressUpdate"] {
+            assert!(!calls.lock().unwrap().iter().any(|call| call == forbidden));
+        }
         assert_eq!(status, 1, "{output}");
         assert_eq!(
             serde_json::from_str::<Value>(&output).unwrap()["code"],
