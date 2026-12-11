@@ -1348,6 +1348,26 @@ mod cli_tests {
         parts.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    #[test]
+    fn pending_entries_do_not_open_the_account_client() {
+        let mut auth = MemoryAuth {
+            active: false,
+            client_calls: 0,
+        };
+        for input in [
+            vec!["queue", "add", "episode123"],
+            vec!["queue", "remove", "episode123"],
+            vec!["progress", "set", "episode123", "--seconds", "0"],
+            vec!["queue", "add", "-invalid"],
+            vec!["--xyz-axi-ambient-context"],
+            vec!["--xyz-axi-ambient-context", "--xyz-axi-managed-hook"],
+            vec!["--xyz-axi-ambient-context", "auth", "status"],
+        ] {
+            run(&args(&input), false, &mut auth);
+        }
+        assert_eq!(auth.client_calls, 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn approved_local_history_uses_snapshot_without_authentication() {
