@@ -201,8 +201,53 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
+fn write_and_publish(
+    file: &mut std::fs::File,
+    parent: HANDLE,
+    sid: &str,
+    target: &[u16],
+    data: &[u8],
+) -> Result<(), &'static str> {
     use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle().cast();
+    unsafe {
+        verify_private(handle, sid)
+            .and_then(|_| file.write_all(data).map_err(|_| "Cannot write export"))
+            .and_then(|_| file.sync_all().map_err(|_| "Cannot sync export"))
+            .and_then(|_| {
+                let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName)
+                    .checked_add(target.len() * 2)
+                    .ok_or("Invalid export path")?
+                    .max(std::mem::size_of::<FILE_RENAME_INFO>());
+                let length = u32::try_from(size).map_err(|_| "Invalid export path")?;
+                let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+                let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+                (*info).Anonymous.ReplaceIfExists = false;
+                (*info).RootDirectory = parent;
+                (*info).FileNameLength =
+                    u32::try_from(target.len() * 2).map_err(|_| "Invalid export path")?;
+                ptr::copy_nonoverlapping(
+                    target.as_ptr(),
+                    ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                    target.len(),
+                );
+                if SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), length) == 0 {
+                    return Err("Cannot commit export; destination may already exist");
+                }
+                Ok(())
+            })
+    }
+}
+
+pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let last = raw
+        .rsplit(|c| *c == b'/' as u16 || *c == b'\\' as u16)
+        .next();
+    if last.is_none_or(|name| name.is_empty() || name == [b'.' as u16]) {
+        return Err("Invalid export path");
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -280,31 +325,7 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<(), &'static str> {
             return Err("Cannot create export");
         }
         let mut file = std::fs::File::from_raw_handle(handle);
-        let result = verify_private(handle, &sid)
-            .and_then(|_| file.write_all(data).map_err(|_| "Cannot write export"))
-            .and_then(|_| file.sync_all().map_err(|_| "Cannot sync export"))
-            .and_then(|_| {
-                let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName)
-                    .checked_add(target.len() * 2)
-                    .ok_or("Invalid export path")?
-                    .max(std::mem::size_of::<FILE_RENAME_INFO>());
-                let length = u32::try_from(size).map_err(|_| "Invalid export path")?;
-                let mut storage = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-                let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-                (*info).Anonymous.ReplaceIfExists = false;
-                (*info).RootDirectory = parent.0;
-                (*info).FileNameLength =
-                    u32::try_from(target.len() * 2).map_err(|_| "Invalid export path")?;
-                ptr::copy_nonoverlapping(
-                    target.as_ptr(),
-                    ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
-                    target.len(),
-                );
-                if SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), length) == 0 {
-                    return Err("Cannot commit export; destination may already exist");
-                }
-                Ok(())
-            });
+        let result = write_and_publish(&mut file, parent.0, &sid, &target, data);
         if result.is_err() {
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
             if SetFileInformationByHandle(
@@ -372,7 +393,7 @@ mod tests {
             };
             let handle = CreateFileW(
                 path.as_ptr(),
-                READ_CONTROL,
+                READ_CONTROL | GENERIC_WRITE | 0x00010000,
                 0,
                 &attributes,
                 windows_sys::Win32::Storage::FileSystem::CREATE_NEW,
@@ -380,8 +401,38 @@ mod tests {
                 ptr::null_mut(),
             );
             assert_ne!(handle, INVALID_HANDLE_VALUE);
-            let handle = OwnedHandle(handle);
-            assert!(verify_private(handle.0, &sid).is_err());
+            let mut file = std::fs::File::from_raw_handle(handle);
+            let parent_path = wide(dir.path().as_os_str()).unwrap();
+            let parent = CreateFileW(
+                parent_path.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            );
+            assert_ne!(parent, INVALID_HANDLE_VALUE);
+            let parent = OwnedHandle(parent);
+            let target: Vec<u16> = "published.md".encode_utf16().collect();
+            assert!(
+                write_and_publish(&mut file, parent.0, &sid, &target, b"private transcript")
+                    .is_err()
+            );
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            assert!(!dir.path().join("published.md").exists());
+        }
+    }
+
+    #[test]
+    fn approved_private_export_rejects_directory_style_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        for separator in ["/", "\\", "/.", "\\."] {
+            let mut path = dir.path().join("missing").into_os_string();
+            path.push(separator);
+            assert!(write_new(Path::new(&path), b"private transcript").is_err());
+            assert!(!dir.path().join("missing").exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
     }
 
