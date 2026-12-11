@@ -193,15 +193,53 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if remaining.is_empty() {
         return home(format, services);
     }
-    if remaining == ["--xyz-axi-ambient-context"]
-        || remaining == ["--xyz-axi-ambient-context", "--xyz-axi-managed-hook"]
+    if remaining.contains(&"--xyz-axi-ambient-context")
+        || remaining.contains(&"--xyz-axi-managed-hook")
     {
-        let args = if matches!(format, Format::Json) {
-            vec!["--format".to_owned(), "json".to_owned()]
+        return if remaining == ["--xyz-axi-ambient-context"]
+            || remaining == ["--xyz-axi-ambient-context", "--xyz-axi-managed-hook"]
+        {
+            (String::new(), 0)
         } else {
-            vec![]
+            error(
+                "Invalid session integration arguments".into(),
+                "Run the session integration through its configured host",
+                format,
+                "VALIDATION_ERROR",
+                2,
+            )
         };
-        return run(&args, terminal, services);
+    }
+    if matches!(
+        remaining.as_slice(),
+        ["queue", "add" | "remove", ..] | ["progress", "set", ..]
+    ) {
+        let group = remaining[0];
+        let command = remaining[1];
+        if matches!(remaining.as_slice(), [_, _, "--help" | "-h"]) {
+            return (render(&write_cli::help(group, command), format), 0);
+        }
+        let help = match (group, command) {
+            ("queue", "add") => "Use xyz-axi queue add <eid>",
+            ("queue", "remove") => "Use xyz-axi queue remove <eid>",
+            _ => "Use xyz-axi progress set <eid> --seconds <N>",
+        };
+        if write_cli::parse(&remaining).is_err() {
+            return error(
+                "Invalid update arguments".into(),
+                help,
+                format,
+                "VALIDATION_ERROR",
+                2,
+            );
+        }
+        return error(
+            "Update is not available; no request was sent".into(),
+            "The account write client is not yet connected",
+            format,
+            "WRITE_UNAVAILABLE",
+            1,
+        );
     }
     if remaining.starts_with(&["setup", "hooks"]) {
         let args = &remaining[2..];
