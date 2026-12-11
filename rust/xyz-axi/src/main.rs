@@ -1324,6 +1324,7 @@ mod cli_tests {
     struct MemoryAuth {
         active: bool,
         client_calls: usize,
+        callback_calls: usize,
     }
     impl AuthServices for MemoryAuth {
         fn open_client(&mut self) -> Result<CliClient, &'static str> {
@@ -1331,6 +1332,7 @@ mod cli_tests {
             Err("NOT_LOGGED_IN")
         }
         fn login(&mut self, replace: bool) -> Result<(), &'static str> {
+            self.callback_calls += 1;
             if self.active && !replace {
                 return Err("SESSION_EXISTS");
             }
@@ -1338,9 +1340,11 @@ mod cli_tests {
             Ok(())
         }
         fn status(&mut self) -> Result<(bool, bool), &'static str> {
+            self.callback_calls += 1;
             Ok((self.active, false))
         }
         fn logout(&mut self) -> Result<bool, &'static str> {
+            self.callback_calls += 1;
             Ok(std::mem::replace(&mut self.active, false))
         }
     }
@@ -1349,10 +1353,11 @@ mod cli_tests {
     }
 
     #[test]
-    fn pending_entries_do_not_open_the_account_client() {
+    fn pending_entries_do_not_call_authentication() {
         let mut auth = MemoryAuth {
             active: false,
             client_calls: 0,
+            callback_calls: 0,
         };
         for input in [
             vec!["queue", "add", "episode123"],
@@ -1366,6 +1371,7 @@ mod cli_tests {
             run(&args(&input), false, &mut auth);
         }
         assert_eq!(auth.client_calls, 0);
+        assert_eq!(auth.callback_calls, 0);
     }
 
     #[cfg(unix)]
@@ -1379,6 +1385,7 @@ mod cli_tests {
         let mut auth = MemoryAuth {
             active: false,
             client_calls: 0,
+            callback_calls: 0,
         };
         let (output, code) = run(
             &args(&[
@@ -1406,6 +1413,7 @@ mod cli_tests {
         let mut auth = MemoryAuth {
             active: false,
             client_calls: 0,
+            callback_calls: 0,
         };
         for command in [
             vec!["history", "list", "--fields", "bad"],
@@ -1453,6 +1461,7 @@ mod cli_tests {
         let mut auth = MemoryAuth {
             active: false,
             client_calls: 0,
+            callback_calls: 0,
         };
         let (root, code) = run(&args(&["--help", "--format", "json"]), false, &mut auth);
         assert_eq!(code, 0);
@@ -1556,6 +1565,7 @@ mod cli_tests {
         let mut auth = MemoryAuth {
             active: false,
             client_calls: 0,
+            callback_calls: 0,
         };
         let (output, code) = run(&args(&["--format", "json"]), false, &mut auth);
         assert_eq!(code, 0);
@@ -1709,6 +1719,7 @@ mod cli_tests {
         let mut auth = MemoryAuth {
             active: true,
             client_calls: 0,
+            callback_calls: 0,
         };
         let (rejected, code) = run(
             &args(&["auth", "login", "--format", "json"]),
