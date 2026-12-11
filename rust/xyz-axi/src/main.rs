@@ -287,7 +287,9 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
         if matches!(action, hooks::Action::Install) {
             return error(
                 "Session integration is not available; no configuration was changed".into(),
-                "Use xyz-axi setup hooks status or uninstall to inspect or remove existing configuration",
+                &format!(
+                    "Use xyz-axi setup hooks status --scope {scope} or xyz-axi setup hooks uninstall --scope {scope} to inspect or remove existing configuration"
+                ),
                 format,
                 "HOOKS_UNAVAILABLE",
                 1,

@@ -27,6 +27,12 @@ fn explicit_hooks_commands_only_change_scratch_configuration() {
         assert_eq!(install.status.code(), Some(1));
         let value: serde_json::Value = serde_json::from_slice(&install.stdout).unwrap();
         assert_eq!(value["code"], "HOOKS_UNAVAILABLE");
+        assert_eq!(
+            value["help"],
+            format!(
+                "Use xyz-axi setup hooks status --scope {scope} or xyz-axi setup hooks uninstall --scope {scope} to inspect or remove existing configuration"
+            )
+        );
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
     }
