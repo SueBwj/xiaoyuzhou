@@ -456,6 +456,23 @@ where
         Ok(response)
     }
 
+    pub fn request_write_path(
+        &self,
+        operation: Operation,
+        query: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> TransportResult {
+        let (response, parsed) = self.request_interpreted(operation, query, body)?;
+        if matches!(operation, Operation::PlaylistPatch) && response.status == 409 {
+            if !response.body.is_empty() {
+                parsed.map_err(|_| "MUTATION_UNCONFIRMED")?;
+            }
+        } else {
+            crate::account_reads::checked_response(response.status, parsed)?;
+        }
+        Ok(response)
+    }
+
     #[allow(dead_code)]
     pub fn request(
         &self,

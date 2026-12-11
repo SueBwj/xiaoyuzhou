@@ -57,7 +57,7 @@ fn classify(response: &Response) -> Result<(), &'static str> {
         headers: Default::default(),
         body: serde_json::to_vec(&response.body).map_err(|_| "INVALID_RESPONSE")?,
     };
-    if let Some(reason) = crate::network::blocked(&raw) {
+    if let Some(reason) = crate::network::blocked_with_body(raw.status, &response.body) {
         return Err(reason);
     }
     if response.status == 401 || response.body.get("code").and_then(Value::as_f64) == Some(401.0) {

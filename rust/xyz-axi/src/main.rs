@@ -224,21 +224,40 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
             ("queue", "remove") => "Use xyz-axi queue remove <eid>",
             _ => "Use xyz-axi progress set <eid> --seconds <N>",
         };
-        if write_cli::parse(&remaining).is_err() {
-            return error(
-                "Invalid update arguments".into(),
-                help,
-                format,
-                "VALIDATION_ERROR",
-                2,
-            );
-        }
-        return error(
-            "Update is not available; no request was sent".into(),
-            "The account write client is not yet connected",
+        let command = match write_cli::parse(&remaining) {
+            Ok(command) => command,
+            Err(_) => {
+                return error(
+                    "Invalid update arguments".into(),
+                    help,
+                    format,
+                    "VALIDATION_ERROR",
+                    2,
+                );
+            }
+        };
+        let client = match services.open_client() {
+            Ok(client) => client,
+            Err(code) => {
+                return error(
+                    "The account client could not be opened".into(),
+                    "Run xyz-axi auth status to check the session",
+                    format,
+                    code,
+                    1,
+                );
+            }
+        };
+        let mut transport = writes::AccountTransport(
+            |operation: network::Operation, query: Option<&str>, body: Option<Vec<u8>>| {
+                client.request_write_path(operation, query, body)
+            },
+        );
+        return write_cli::execute(
+            command,
+            &mut transport,
             format,
-            "WRITE_UNAVAILABLE",
-            1,
+            &chrono::Local::now().to_rfc3339(),
         );
     }
     if remaining.starts_with(&["setup", "hooks"]) {
@@ -443,7 +462,16 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     if matches!(remaining.as_slice(), ["queue", "--help" | "-h"]) {
         return (
             render(
-                &json!({"usage":"xyz-axi queue list [--limit N] [--fields LIST]","description":"List the playback queue","examples":["xyz-axi queue list"]}),
+                &json!({"usage":"xyz-axi queue <list|add|remove> [options]","description":"Inspect or update the playback queue","examples":["xyz-axi queue list", "xyz-axi queue add --help", "xyz-axi queue remove --help"]}),
+                format,
+            ),
+            0,
+        );
+    }
+    if matches!(remaining.as_slice(), ["progress", "--help" | "-h"]) {
+        return (
+            render(
+                &json!({"usage":"xyz-axi progress set <eid> --seconds <N>","description":"Update playback progress"}),
                 format,
             ),
             0,
@@ -455,7 +483,7 @@ fn run(args: &[String], terminal: bool, services: &mut impl AuthServices) -> (St
     let value = match remaining.as_slice() {
         [] | ["--help"] | ["-h"] => json!({
             "description": "Xiaoyuzhou command line interface",
-            "usage": "xyz-axi <auth|history|stats|queue|inbox|recommendations> [options]",
+            "usage": "xyz-axi <auth|history|stats|queue|progress|inbox|recommendations> [options]",
             "help": "Use a command's --help for its options"
         }),
         ["auth", "--help"] | ["auth", "-h"] => json!({
@@ -1360,9 +1388,6 @@ mod cli_tests {
             callback_calls: 0,
         };
         for input in [
-            vec!["queue", "add", "episode123"],
-            vec!["queue", "remove", "episode123"],
-            vec!["progress", "set", "episode123", "--seconds", "0"],
             vec!["queue", "add", "-invalid"],
             vec!["--xyz-axi-ambient-context"],
             vec!["--xyz-axi-ambient-context", "--xyz-axi-managed-hook"],
@@ -1372,6 +1397,129 @@ mod cli_tests {
         }
         assert_eq!(auth.client_calls, 0);
         assert_eq!(auth.callback_calls, 0);
+    }
+
+    #[test]
+    fn approved_write_dispatch_uses_shared_account_transport() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Store(Arc<Mutex<Option<(u64, Vec<u8>)>>>);
+        impl coordination::CredentialStore for Store {
+            fn load(&self) -> Result<Option<(u64, Vec<u8>)>, ()> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn save(&self, generation: u64, data: &[u8]) -> Result<(), ()> {
+                *self.0.lock().unwrap() = Some((generation, data.to_vec()));
+                Ok(())
+            }
+            fn delete(&self) -> Result<bool, ()> {
+                Ok(self.0.lock().unwrap().take().is_some())
+            }
+        }
+        struct Fixture {
+            dir: tempfile::TempDir,
+            store: Store,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl AuthServices for Fixture {
+            fn login(&mut self, _: bool) -> Result<(), &'static str> {
+                unreachable!()
+            }
+            fn status(&mut self) -> Result<(bool, bool), &'static str> {
+                unreachable!()
+            }
+            fn logout(&mut self) -> Result<bool, &'static str> {
+                unreachable!()
+            }
+            fn open_client(&mut self) -> Result<CliClient, &'static str> {
+                let calls = self.calls.clone();
+                let send: CliTransport = Box::new(move |op, query, headers, body| {
+                    let value = match op {
+                        network::Operation::PlaylistPull => {
+                            calls.lock().unwrap().push("pull".into());
+                            json!({"data":{"list":[],"sha":"rev-1"}})
+                        }
+                        network::Operation::EpisodeGet => {
+                            assert_eq!(query, Some("episode123"));
+                            calls.lock().unwrap().push("episode".into());
+                            json!({"data":{"eid":"episode123","pid":"podcast123","duration":3600}})
+                        }
+                        network::Operation::PlaybackProgressUpdate => {
+                            assert!(
+                                chrono::DateTime::parse_from_rfc3339(
+                                    headers.get("local-time").unwrap().to_str().unwrap()
+                                )
+                                .is_ok()
+                            );
+                            let data: Value =
+                                serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+                            assert_eq!(data["data"][0]["eid"], "episode123");
+                            assert_eq!(data["data"][0]["progress"], 120);
+                            calls.lock().unwrap().push("update".into());
+                            json!({"data":{}})
+                        }
+                        _ => panic!("unexpected request"),
+                    };
+                    Ok(network::ApiResponse {
+                        status: 200,
+                        headers: Default::default(),
+                        body: serde_json::to_vec(&value).unwrap(),
+                    })
+                });
+                connect_account_client(self.dir.path(), Box::new(self.store.clone()), send)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store(Arc::new(Mutex::new(None)));
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut fixture = Fixture {
+            dir,
+            store,
+            calls: calls.clone(),
+        };
+        let (output, code) = run(
+            &args(&["queue", "remove", "episode123", "--format", "json"]),
+            false,
+            &mut fixture,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["status"],
+            "noop"
+        );
+        let (output, code) = run(
+            &args(&[
+                "progress",
+                "set",
+                "episode123",
+                "--seconds",
+                "120",
+                "--format",
+                "json",
+            ]),
+            false,
+            &mut fixture,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["status"],
+            "updated"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["pull", "episode", "update"]);
     }
 
     #[cfg(unix)]

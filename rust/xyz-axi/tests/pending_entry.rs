@@ -14,20 +14,6 @@ fn run(args: &[&str]) -> std::process::Output {
 #[test]
 fn approved_write_commands_validate_before_the_client_is_available() {
     for args in [
-        vec!["queue", "add", "episode123"],
-        vec!["queue", "remove", "episode123"],
-        vec!["progress", "set", "episode123", "--seconds", "0"],
-        vec!["progress", "set", "--seconds", "0", "episode123"],
-    ] {
-        let mut args = args;
-        args.extend(["--format", "json"]);
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(1));
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["code"], "WRITE_UNAVAILABLE");
-        assert!(output.stderr.is_empty());
-    }
-    for args in [
         vec!["queue", "add", "-episode"],
         vec!["progress", "set", "episode123", "--seconds", "-1"],
         vec!["progress", "set", "episode123", "--seconds", "1", "extra"],

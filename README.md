@@ -9,7 +9,7 @@ swift build
 swift test
 ```
 
-The Rust workspace is a parallel implementation under development. It supports authentication, account summaries, history (including local 1.0.0 snapshots), statistics, queue reads, inbox updates, and recommendations. Episode details, transcripts, queue changes, progress updates, and hooks remain in development; the Swift executable remains the complete implementation until cutover. Build and test the Rust workspace separately with:
+The Rust workspace is a parallel implementation under development. It supports authentication, account summaries, history (including local 1.0.0 snapshots), statistics, queue reads and changes, progress updates, inbox updates, and recommendations. Episode details, transcripts, and hooks remain in development; the Swift executable remains the complete implementation until cutover. Build and test the Rust workspace separately with:
 
 ```sh
 cargo build --workspace --locked
