@@ -754,7 +754,7 @@ fn home_with_read_only(
             Err(error) => return Err(error),
         };
         let client = if read_only {
-            client.without_remote_mutations()
+            client.for_session_home()
         } else {
             client
         };
@@ -2180,7 +2180,13 @@ mod cli_tests {
                         network::Operation::PlaylistPull => {
                             json!({"data":{"list":[],"sha":"rev-1"}})
                         }
+                        network::Operation::HistoryList if total_case == 4 => {
+                            json!({"data":[{"episode":{"eid":"ep-a","title":"First episode","podcast":{"pid":"show-a","title":"A show"}}}]})
+                        }
                         network::Operation::HistoryList => json!({"data":[]}),
+                        network::Operation::PlaybackProgressList => {
+                            json!({"data":[{"eid":"ep-a","pid":"show-a","progress":0,"playedAt":"2026-01-01T10:30:00Z"}]})
+                        }
                         _ => panic!("unexpected request"),
                     };
                     Ok(network::ApiResponse {
@@ -2268,6 +2274,21 @@ mod cli_tests {
             assert_eq!(home["degraded"], true);
             assert_eq!(home["total_played_seconds"], Value::Null);
         }
+        calls.lock().unwrap().clear();
+        auth.total_case = 4;
+        let (output, status) = home_with_read_only(Format::Json, &mut auth, true);
+        assert_eq!(status, 0, "{output}");
+        let home: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(home["recent_history"][0]["eid"], "ep-a");
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "PlaybackProgressList")
+                .count(),
+            1
+        );
         calls.lock().unwrap().clear();
         auth.total_case = 3;
         let (output, status) = home_with_read_only(Format::Json, &mut auth, true);
