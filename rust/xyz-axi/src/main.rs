@@ -711,6 +711,14 @@ fn current_guidance() -> Result<String, &'static str> {
 }
 
 fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
+    home_with_read_only(format, services, false)
+}
+
+fn home_with_read_only(
+    format: Format,
+    services: &mut impl AuthServices,
+    read_only: bool,
+) -> (String, u8) {
     let bin = match std::env::current_exe() {
         Ok(path) => {
             let base = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -742,6 +750,11 @@ fn home(format: Format, services: &mut impl AuthServices) -> (String, u8) {
                 );
             }
             Err(error) => return Err(error),
+        };
+        let client = if read_only {
+            client.without_remote_mutations()
+        } else {
+            client
         };
         let (stats, queue, history) = std::thread::scope(|scope| {
             let stats = scope.spawn(|| account_reads::stats(&client));
@@ -2145,6 +2158,13 @@ mod cli_tests {
                             if fail_profile {
                                 return Err("NETWORK_ERROR");
                             }
+                            if total_case == 3 {
+                                return Ok(network::ApiResponse {
+                                    status: 401,
+                                    headers: reqwest::header::HeaderMap::new(),
+                                    body: br#"{"code":401}"#.to_vec(),
+                                });
+                            }
                             json!({"data":{"uid":"user-a"}})
                         }
                         network::Operation::UserStatsGet => {
@@ -2199,6 +2219,14 @@ mod cli_tests {
             fail_profile: false,
             total_case: 0,
         };
+        let (home_output, home_status) = home_with_read_only(Format::Json, &mut auth, true);
+        assert_eq!(home_status, 0, "{home_output}");
+        let home_value: Value = serde_json::from_str(&home_output).unwrap();
+        assert_eq!(home_value["authenticated"], true);
+        assert_eq!(home_value["queue_count"], 0);
+        assert_eq!(home_value["total_played_seconds"], 0);
+        assert_eq!(home_value["guidance"], current_guidance().unwrap());
+        calls.lock().unwrap().clear();
         let (output, status) = run(&args(&["stats", "--format", "json"]), false, &mut auth);
         assert_eq!(status, 0);
         let value: Value = serde_json::from_str(&output).unwrap();
@@ -2233,6 +2261,13 @@ mod cli_tests {
             assert_eq!(home["degraded"], true);
             assert_eq!(home["total_played_seconds"], Value::Null);
         }
+        auth.total_case = 3;
+        let (output, status) = home_with_read_only(Format::Json, &mut auth, true);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["code"],
+            "AUTH_EXPIRED"
+        );
     }
 
     #[test]
