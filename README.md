@@ -9,7 +9,7 @@ swift build
 swift test
 ```
 
-The Rust workspace is a parallel implementation under development. It supports authentication, account summaries, history (including local 1.0.0 snapshots), statistics, queue reads and changes, progress updates, inbox updates, and recommendations. Episode details, transcripts, and hooks remain in development; the Swift executable remains the complete implementation until cutover. Build and test the Rust workspace separately with:
+The Rust workspace supports the Swift command set, including queue changes, progress updates, episode details and comments, and local and remote transcripts. Build and test Rust with:
 
 ```sh
 cargo build --workspace --locked
@@ -27,9 +27,9 @@ The package targets macOS 14 or later.
 Build and install the executable locally:
 
 ```sh
-swift build -c release --product xyz-axi
+cargo build --workspace --locked --release
 mkdir -p "$HOME/.local/bin"
-cp "$(swift build -c release --show-bin-path)/xyz-axi" "$HOME/.local/bin/xyz-axi"
+install -m 755 target/release/xyz-axi "$HOME/.local/bin/xyz-axi"
 xyz-axi
 xyz-axi --help
 xyz-axi --format json

@@ -389,7 +389,8 @@ where
         })
     }
 
-    pub fn without_remote_mutations(mut self) -> Self {
+    #[cfg(test)]
+    fn without_remote_mutations(mut self) -> Self {
         self.read_only = true;
         self
     }

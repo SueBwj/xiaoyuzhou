@@ -61,8 +61,7 @@ fn swift_integer(value: &Value) -> Option<i64> {
     let number = value.as_f64()?;
     if number.is_finite()
         && number.fract() == 0.0
-        && number >= -9_223_372_036_854_775_808.0
-        && number < 9_223_372_036_854_775_808.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&number)
     {
         Some(number as i64)
     } else {
@@ -136,20 +135,18 @@ impl Snapshot {
                 && state == Some("exhausted")
                 && s.get("hasMore") == Some(&Value::Bool(false))
                 && s.get("error").is_none_or(Value::is_null)
-                && pages.unwrap() > 0
+                && pages.is_some_and(|count| count > 0)
             {
                 "complete"
-            } else if stop == Some("max_pages_reached")
+            } else if (stop == Some("max_pages_reached")
                 && state == Some("more_available")
                 && s.get("hasMore") == Some(&Value::Bool(true))
-                && s.get("error").is_none_or(Value::is_null)
-            {
-                "partial"
-            } else if matches!(
-                stop,
-                Some("cursor_anomaly" | "shape_anomaly" | "request_failed")
-            ) && state == Some("unknown")
-                && s.get("hasMore").is_none_or(Value::is_null)
+                && s.get("error").is_none_or(Value::is_null))
+                || (matches!(
+                    stop,
+                    Some("cursor_anomaly" | "shape_anomaly" | "request_failed")
+                ) && state == Some("unknown")
+                    && s.get("hasMore").is_none_or(Value::is_null))
             {
                 "partial"
             } else {

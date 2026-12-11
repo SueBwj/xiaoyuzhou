@@ -21,15 +21,15 @@ Run `xyz-axi history --help`, `xyz-axi history list --help`, `xyz-axi history re
 or `xyz-axi history summary --help` for account listening history and `--input` 1.0.0 local snapshot options.
 Run `xyz-axi stats --help` for account listening statistics (`total_played_seconds`).
 Run `xyz-axi queue --help` or `xyz-axi queue list --help` for the playback queue.
-<!-- xyz-axi:reads:end -->
-<!-- xyz-axi:additional:start -->
-Run `xyz-axi queue add --help` or `xyz-axi queue remove --help` for idempotent queue updates.
-Run `xyz-axi progress --help` or `xyz-axi progress set --help` for updating episode playback progress.
 Run `xyz-axi episode --help`, `xyz-axi episode view --help`, or `xyz-axi episode comments --help`
 for authenticated episode detail (`episode view <eid> [--full]`, truncated to 1,000 characters by default)
 and read-only primary comment pagination (`episode comments <eid> [--limit N] [--cursor <token>] [--order hot|time|timestamp]`).
 Run `xyz-axi transcript --help` for `transcript view|search|export` with either `--input <file>` (local JSON)
 or `--eid <eid>` (fetches transcript URL via account session, then downloads JSON with an uncredentialed 10 MiB HTTPS client).
+<!-- xyz-axi:reads:end -->
+<!-- xyz-axi:additional:start -->
+Run `xyz-axi queue add --help` or `xyz-axi queue remove --help` for idempotent queue updates.
+Run `xyz-axi progress --help` or `xyz-axi progress set --help` for updating episode playback progress.
 <!-- xyz-axi:additional:end -->
 <!-- xyz-axi:safety:start -->
 Never pass credentials, phone numbers, codes, or tokens in CLI arguments or environment variables.

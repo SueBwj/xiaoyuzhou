@@ -151,9 +151,9 @@ where
                 None => ("missing", None),
                 Some(Value::Null) => ("explicit_null", None),
                 Some(value)
-                    if value.as_f64().is_some_and(|n| {
-                        n.is_finite() && n >= 0.0 && n < 9_223_372_036_854_775_808.0
-                    }) =>
+                    if value
+                        .as_f64()
+                        .is_some_and(|n| (0.0..9_223_372_036_854_775_808.0).contains(&n)) =>
                 {
                     ("present", Some(value.clone()))
                 }

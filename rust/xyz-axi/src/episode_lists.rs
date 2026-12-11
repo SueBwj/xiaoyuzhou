@@ -110,44 +110,6 @@ fn row(
     Ok((Value::Object(selected), notice))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approved_lists_fall_back_from_blank_direct_podcast_id() {
-        let episode = json!({"eid":"ep-a","title":"Episode","pid":"  ","podcast":{"pid":"show-a"}});
-        for strict in [true, false] {
-            let (result, _) = row(&episode, &["pid"], None, strict).unwrap();
-            assert_eq!(result["pid"], "show-a");
-        }
-    }
-
-    #[test]
-    fn approved_inbox_is_strict_and_recommendations_tolerate_optional_damage() {
-        let episode = json!({"eid":"ep-a", "title":"First episode", "podcast":{"title":42}, "duration":"invalid"});
-        assert!(
-            row(
-                &episode,
-                &["eid", "podcast_title", "duration_seconds"],
-                None,
-                true
-            )
-            .is_err()
-        );
-        let (result, _) = row(
-            &episode,
-            &["eid", "podcast_title", "duration_seconds"],
-            None,
-            false,
-        )
-        .unwrap();
-        assert_eq!(result["eid"], "ep-a");
-        assert_eq!(result["podcast_title"], Value::Null);
-        assert_eq!(result["duration_seconds"], Value::Null);
-    }
-}
-
 pub fn inbox<S, T>(
     client: &AccountClient<S, T>,
     limit: usize,
@@ -325,19 +287,16 @@ where
                         if let Some(items) = entry.get("data").and_then(Value::as_array) {
                             for item in items {
                                 if item.get("targetType").and_then(Value::as_str) == Some("EPISODE")
+                                    && let Some(target) = item.get("target")
                                 {
-                                    if let Some(target) = item.get("target") {
-                                        if let Some(items) = target.as_array() {
-                                            for item in items {
-                                                episodes.push(
-                                                    item.get("episode").unwrap_or(item).clone(),
-                                                );
-                                            }
-                                        } else {
-                                            episodes.push(
-                                                target.get("episode").unwrap_or(target).clone(),
-                                            );
+                                    if let Some(items) = target.as_array() {
+                                        for item in items {
+                                            episodes
+                                                .push(item.get("episode").unwrap_or(item).clone());
                                         }
+                                    } else {
+                                        episodes
+                                            .push(target.get("episode").unwrap_or(target).clone());
                                     }
                                 }
                             }
@@ -384,4 +343,42 @@ where
     Ok(
         json!({"source":"recommendations", "refreshed":client.was_refreshed()?, "kind":kind, "pages_fetched":pages, "stop_reason":stop, "next_cursor":next, "empty":rows.is_empty(), "has_more":next.is_some(), "description_truncated":rows.iter().any(|row| row.get("description_total_characters").is_some()), "returned":rows.len(), "rows":rows, "help":notices}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approved_lists_fall_back_from_blank_direct_podcast_id() {
+        let episode = json!({"eid":"ep-a","title":"Episode","pid":"  ","podcast":{"pid":"show-a"}});
+        for strict in [true, false] {
+            let (result, _) = row(&episode, &["pid"], None, strict).unwrap();
+            assert_eq!(result["pid"], "show-a");
+        }
+    }
+
+    #[test]
+    fn approved_inbox_is_strict_and_recommendations_tolerate_optional_damage() {
+        let episode = json!({"eid":"ep-a", "title":"First episode", "podcast":{"title":42}, "duration":"invalid"});
+        assert!(
+            row(
+                &episode,
+                &["eid", "podcast_title", "duration_seconds"],
+                None,
+                true
+            )
+            .is_err()
+        );
+        let (result, _) = row(
+            &episode,
+            &["eid", "podcast_title", "duration_seconds"],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["eid"], "ep-a");
+        assert_eq!(result["podcast_title"], Value::Null);
+        assert_eq!(result["duration_seconds"], Value::Null);
+    }
 }

@@ -18,4 +18,5 @@ fn removes_terminal_sequences_and_controls() {
         plain_text("链接\u{1b}]8;;https://example.com\u{7}正文\u{1b}]8;;\u{1b}\\"),
         "链接正文"
     );
+    assert_eq!(plain_text("a\u{202e}b\u{2069} 👩‍💻"), "ab 👩‍💻");
 }

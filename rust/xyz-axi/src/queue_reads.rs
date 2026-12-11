@@ -48,17 +48,16 @@ where
         Ok::<_, &'static str>((metadata, progress.join().map_err(|_| "REQUEST_FAILED")??))
     })?;
     for item in &metadata {
-        if let Some(state) = progress.get_mut(&item.eid) {
-            if item
+        if let Some(state) = progress.get_mut(&item.eid)
+            && item
                 .pid
                 .as_ref()
                 .is_some_and(|expected| state.pid.as_ref().is_some_and(|actual| actual != expected))
-            {
-                state.status = "rejected_anomaly";
-                state.seconds = None;
-                state.played_at = None;
-                complete = false;
-            }
+        {
+            state.status = "rejected_anomaly";
+            state.seconds = None;
+            state.played_at = None;
+            complete = false;
         }
     }
     let rows: Vec<_> = metadata.iter().map(|item| {

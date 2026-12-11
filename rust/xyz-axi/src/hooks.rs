@@ -28,8 +28,11 @@ fn managed_hook(hook: &Value) -> bool {
             return false;
         }
         let words: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let Ok(script) = String::from_utf16(&words) else {
             return false;
@@ -347,8 +350,11 @@ mod launch_tests {
         let encoded = command.split_once(" -EncodedCommand ").unwrap().1;
         let bytes = STANDARD.decode(encoded).unwrap();
         let words: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let script = String::from_utf16(&words).unwrap();
         let argument = script
