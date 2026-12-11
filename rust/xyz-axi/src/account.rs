@@ -357,6 +357,7 @@ pub struct AccountClient<S, T> {
     store: S,
     transport: T,
     read_only: bool,
+    session_reads: Option<std::sync::Mutex<u8>>,
     state: std::sync::Mutex<ClientState>,
     refreshed_signal: std::sync::Condvar,
 }
@@ -376,6 +377,7 @@ where
             store,
             transport,
             read_only: false,
+            session_reads: None,
             state: std::sync::Mutex::new(ClientState {
                 generation,
                 session,
@@ -389,6 +391,12 @@ where
 
     pub fn without_remote_mutations(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    pub fn for_session_home(mut self) -> Self {
+        self.read_only = true;
+        self.session_reads = Some(std::sync::Mutex::new(0));
         self
     }
 
@@ -525,6 +533,21 @@ where
         };
         if self.read_only && is_write {
             return Err("READ_ONLY_SESSION");
+        }
+        if let Some(reads) = &self.session_reads {
+            let bit = match operation {
+                Operation::ProfileGet => 1,
+                Operation::UserStatsGet => 2,
+                Operation::PlaylistPull => 4,
+                Operation::HistoryList => 8,
+                Operation::PlaybackProgressList => 16,
+                _ => return Err("READ_ONLY_SESSION"),
+            };
+            let mut attempted = reads.lock().map_err(|_| "READ_ONLY_SESSION")?;
+            if *attempted & bit != 0 {
+                return Err("READ_ONLY_SESSION");
+            }
+            *attempted |= bit;
         }
         // Validate the endpoint and query before constructing credential-bearing headers.
         operation.url(query).map_err(|_| "INVALID_OPERATION")?;
@@ -743,6 +766,72 @@ mod tests {
             [Operation::EpisodeGet]
         ));
         assert!(!client.was_refreshed().unwrap());
+    }
+
+    #[test]
+    fn approved_session_home_limits_operations_and_repeated_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = Store::default();
+        let session = json!({"accessToken":"fixture-access","refreshToken":"fixture-refresh","deviceId":"fixture-device"});
+        coordination::commit(
+            dir.path(),
+            &store,
+            0,
+            false,
+            &serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        let calls = Mutex::new(Vec::new());
+        let transport = |operation, _: Option<&str>, _: HeaderMap, _: Option<Vec<u8>>| {
+            calls.lock().unwrap().push(operation);
+            Ok(ApiResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: br#"{"data":{}}"#.to_vec(),
+            })
+        };
+        let client = AccountClient::new(dir.path(), store, transport)
+            .unwrap()
+            .for_session_home();
+        for (operation, query) in [
+            (Operation::ProfileGet, None),
+            (Operation::UserStatsGet, Some("user-a")),
+            (Operation::PlaylistPull, None),
+            (Operation::HistoryList, None),
+            (Operation::PlaybackProgressList, None),
+        ] {
+            assert!(client.request(operation, query, None).is_ok());
+            assert_eq!(
+                client.request(operation, query, None).err(),
+                Some("READ_ONLY_SESSION")
+            );
+        }
+        for operation in [
+            Operation::EpisodeGet,
+            Operation::InboxList,
+            Operation::PlaylistPatch,
+            Operation::PlaybackProgressUpdate,
+        ] {
+            assert_eq!(
+                client.request(operation, None, None).err(),
+                Some("READ_ONLY_SESSION")
+            );
+        }
+        assert!(matches!(
+            calls.lock().unwrap().as_slice(),
+            [
+                Operation::ProfileGet,
+                Operation::UserStatsGet,
+                Operation::PlaylistPull,
+                Operation::HistoryList,
+                Operation::PlaybackProgressList
+            ]
+        ));
     }
 
     #[test]
